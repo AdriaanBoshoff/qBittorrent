@@ -445,3 +445,219 @@ fn sharing_uploads_while_downloading() {
     let (got, _) = shares_while_downloading(Sharing::Always);
     assert!(got > 0);
 }
+
+#[test]
+fn files_can_be_chosen_and_dropped_during_a_download() {
+    change_the_choice(false);
+}
+
+#[test]
+fn a_changed_choice_survives_a_restart() {
+    change_the_choice(true);
+}
+
+fn change_the_choice(restart: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("Pack");
+    std::fs::create_dir_all(source.join("more")).unwrap();
+    // Not multiples of the piece size, so pieces span two files.
+    let parts = [
+        content(7, 5_300_001),
+        content(8, 2_100_003),
+        content(9, 900_005),
+    ];
+    let names = ["a.bin", "more\\b.bin", "more\\c.bin"];
+    for (name, bytes) in names.iter().zip(&parts) {
+        std::fs::write(source.join(name), bytes).unwrap();
+    }
+    let seeder = seed(&source);
+    let file = temp.path().join("pack.torrent");
+    std::fs::write(&file, &seeder.torrent).unwrap();
+    let downloads = temp.path().join("Downloads");
+    let settings = Settings {
+        download_dir: downloads.clone(),
+        discovery: false,
+        down_limit: 900,
+        sharing: Sharing::UntilDone,
+        first_peers: vec![seeder.address],
+        ..Default::default()
+    };
+    let data = temp.path().join("data");
+    let mut engine = start(&data, settings.clone());
+    engine.send(Command::ReviewFile(file));
+    let review = reviewed(&engine).unwrap();
+    let index = |name: &str| review.files.iter().position(|f| f.path == name).unwrap();
+    let [a, b, c] = names.map(index);
+    engine.send(Command::Add(Box::new(NewTorrent {
+        download_dir: downloads.clone(),
+        folder: review.folder.clone(),
+        paths: review.files.iter().map(|f| f.path.clone()).collect(),
+        wanted: vec![a],
+        reuse_files: false,
+        review: review.clone(),
+    })));
+    added(&engine).unwrap();
+    let root = downloads.join("Pack");
+    let id = review.info_hash.clone();
+    let select = |engine: &Engine, files: Vec<usize>, on: bool| {
+        engine.send(Command::Select {
+            id: id.clone(),
+            files,
+            on,
+        });
+    };
+    let wanted = |engine: &Engine| -> Vec<usize> {
+        let t = engine.snapshot().torrents.remove(0);
+        (0..t.files.len()).filter(|i| t.files[*i].wanted).collect()
+    };
+    let sorted = |mut list: Vec<usize>| {
+        list.sort_unstable();
+        list
+    };
+
+    // Halfway through the first file, swap it for the folder with the other two.
+    wait("half of the first file", || {
+        (*engine.snapshot().torrents.first()?.file_have.get(a)? > 1_500_000).then_some(())
+    });
+    assert!(!root.join("more").exists());
+    select(&engine, vec![b, c], true);
+    select(&engine, vec![a], false);
+    let others = sorted(vec![b, c]);
+    wait("the new choice", || {
+        (wanted(&engine) == others).then_some(())
+    });
+    assert!(root.join("more\\b.bin").exists() && !root.join("a.bin").exists());
+    // At least one file must stay.
+    select(&engine, vec![b, c], false);
+    wait("a refusal", || match engine.events.try_recv() {
+        Ok(Event::Problem(p)) => {
+            assert!(p.contains("at least one"), "{p}");
+            Some(())
+        }
+        _ => None,
+    });
+    let t = wait_for(&engine, Status::Finished);
+    assert!(t.file_have[a] < parts[0].len() as u64, "it was not stopped");
+    let kept = t.file_have[a];
+    assert_eq!(std::fs::read(root.join("more\\b.bin")).unwrap(), parts[1]);
+    assert_eq!(std::fs::read(root.join("more\\c.bin")).unwrap(), parts[2]);
+
+    // Finished files stay when their box is cleared, also after a restart.
+    select(&engine, vec![b], false);
+    let usage = engine.snapshot().all_time;
+    assert!(usage.down >= parts[1].len() as u64 && usage == engine.snapshot().session);
+    if restart {
+        engine.stop();
+        engine = start(&data, settings);
+        wait_for(&engine, Status::Finished);
+        assert_eq!(wanted(&engine), others);
+        let s = engine.snapshot();
+        assert!(s.all_time.down >= usage.down && s.session.down == 0);
+        assert!(
+            s.torrents[0].file_have[a] >= kept,
+            "received parts were lost"
+        );
+    }
+
+    // Choosing the first file again starts the finished torrent.
+    select(&engine, vec![a], true);
+    if restart {
+        // The address of the other client is not saved, so this only shows that it started.
+        let t = wait_for(&engine, Status::Downloading);
+        assert!(t.files[a].wanted && t.file_have[a] >= kept);
+        assert!(root.join("a.bin").exists());
+        return engine.stop();
+    }
+    wait("the first file", || {
+        let t = engine.snapshot().torrents.remove(0);
+        (t.status == Status::Finished && t.files[a].wanted).then_some(())
+    });
+    assert_eq!(std::fs::read(root.join("a.bin")).unwrap(), parts[0]);
+    assert!(!root.join(".teal-skipped").exists());
+    #[cfg(windows)]
+    assert!(std::fs::read_to_string(root.join("a.bin:Zone.Identifier")).is_ok());
+
+    engine.send(Command::Remove {
+        id: id.clone(),
+        delete_files: true,
+    });
+    wait("files to go", || (!root.exists()).then_some(()));
+    engine.stop();
+}
+
+#[test]
+fn a_film_can_be_read_while_it_downloads() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("Film");
+    std::fs::create_dir_all(&source).unwrap();
+    let film = content(3, 12_000_007);
+    std::fs::write(source.join("film.mkv"), &film).unwrap();
+    std::fs::write(source.join("other.bin"), content(4, 1_000_003)).unwrap();
+    let seeder = seed(&source);
+    let file = temp.path().join("film.torrent");
+    std::fs::write(&file, &seeder.torrent).unwrap();
+    let downloads = temp.path().join("Downloads");
+    let settings = Settings {
+        download_dir: downloads.clone(),
+        discovery: false,
+        down_limit: 2000,
+        sharing: Sharing::UntilDone,
+        first_peers: vec![seeder.address],
+        ..Default::default()
+    };
+    let mut engine = start(&temp.path().join("data"), settings);
+    engine.send(Command::ReviewFile(file));
+    let review = reviewed(&engine).unwrap();
+    let index = |name: &str| review.files.iter().position(|f| f.path == name).unwrap();
+    let (film_id, other) = (index("film.mkv"), index("other.bin"));
+    engine.send(Command::Add(Box::new(NewTorrent {
+        download_dir: downloads.clone(),
+        folder: review.folder.clone(),
+        paths: review.files.iter().map(|f| f.path.clone()).collect(),
+        wanted: vec![film_id],
+        reuse_files: false,
+        review: review.clone(),
+    })));
+    added(&engine).unwrap();
+    let id = review.info_hash.clone();
+
+    // The end comes first when the player asks for it, long before the download is done.
+    let (reader, open) = engine.link.read(&id, film_id);
+    let at = film.len() - 1000;
+    assert_eq!(reader.read(at as u64, 4000), film[at..]);
+    let have = engine.snapshot().torrents[0].have;
+    assert!(have < film.len() as u64, "it was already complete");
+
+    // Closing ends a read that waits for a part, also when the torrent is paused.
+    engine.send(Command::Pause(id.clone()));
+    wait_for(&engine, Status::Paused);
+    let begin = Instant::now();
+    let waiting = std::thread::spawn(move || reader.read(6_000_000, 10));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!waiting.is_finished());
+    drop(open);
+    assert!(waiting.join().unwrap().is_empty());
+    assert!(begin.elapsed() < Duration::from_secs(2));
+
+    // A read that started while paused goes on after the torrent is resumed.
+    let (reader, open) = engine.link.read(&id, film_id);
+    let waiting = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        loop {
+            let part = reader.read(all.len() as u64, 300_000);
+            if part.is_empty() {
+                return all;
+            }
+            all.extend(part);
+        }
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    engine.send(Command::Resume(id.clone()));
+    assert!(waiting.join().unwrap() == film, "the film came out changed");
+    drop(open);
+
+    // A skipped file is not opened, because reading would download it.
+    let (reader, _open) = engine.link.read(&id, other);
+    assert!(reader.read(0, 10).is_empty());
+    engine.stop();
+}

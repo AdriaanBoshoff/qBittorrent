@@ -1,19 +1,28 @@
 //! Saves a picture of every screen, filled with sample torrents. It uses no network.
 //! Run with: cargo run --example preview -- <folder>
 
-use eframe::egui::{self, ViewportCommand};
-use std::{path::PathBuf, sync::Arc};
+use eframe::{
+    egui::{self, ViewportCommand},
+    wgpu::TextureFormat,
+};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use teal::{
-    engine::{FileRow, Health, Peer, Snapshot, Status, Torrent},
+    engine::{FileRow, Health, Peer, Snapshot, Status, Torrent, Usage},
     geo::{Details, GeoState, Network},
     safety::{Review, ReviewFile, risk},
     settings::Settings,
     ui::{
         App, Dialog, Tab,
         add::{AddDialog, Draft},
+        player::{Playback, Volume},
         theme,
     },
 };
+use teal_player::{Frame, State, Track, View};
 
 fn torrent(
     name: &str,
@@ -38,9 +47,12 @@ fn torrent(
         path: path.into(),
         len: (size as f64 * share) as u64,
         wanted,
+        padding: false,
     };
     let files = vec![
-        file(name, 0.97, true),
+        file(&format!("{name}.mkv"), 0.97, true),
+        file("Extras\\Wallpapers\\Night.mp4", 0.002, true),
+        file("Extras\\Wallpapers\\Day.png", 0.002, false),
         file("Extras\\SHA256SUMS", 0.0, true),
         file("Extras\\setup.exe", 0.03, false),
     ];
@@ -139,6 +151,14 @@ fn sample() -> Snapshot {
     use Status::*;
     Snapshot {
         health: Health::Running,
+        session: Usage {
+            down: 7_400_000_000,
+            up: 812_000_000,
+        },
+        all_time: Usage {
+            down: 1_284_000_000_000,
+            up: 963_000_000_000,
+        },
         geo: GeoState::Ready,
         watched: Some("ubuntu-26.04-desktop-amd64.iso".into()),
         peers: peers(),
@@ -223,14 +243,109 @@ fn draft() -> Draft {
     )
 }
 
+/// A drawn landscape, so no real film is needed.
+fn picture() -> Frame {
+    let (w, h) = (1280usize, 536usize);
+    let (mut y, mut u, mut v) = (vec![0; w * h], Vec::new(), Vec::new());
+    let hill = |x: usize, base: f64, wave: f64| {
+        let x = x as f64 / w as f64;
+        base + 0.06 * (x * wave).sin() + 0.03 * (x * wave * 2.7).cos()
+    };
+    let color = |x: usize, row: usize| {
+        let down = row as f64 / h as f64;
+        if down > hill(x, 0.78, 6.0) {
+            (38.0, 126.0, 122.0)
+        } else if down > hill(x, 0.62, 9.0) {
+            (62.0, 136.0, 118.0)
+        } else {
+            (96.0 + 90.0 * down, 140.0 - 24.0 * down, 116.0 + 36.0 * down)
+        }
+    };
+    for row in 0..h {
+        for x in 0..w {
+            let c = color(x, row);
+            y[row * w + x] = c.0 as u8;
+            if row % 2 == 0 && x % 2 == 0 {
+                u.push(c.1 as u8);
+                v.push(c.2 as u8);
+            }
+        }
+    }
+    y.extend(u);
+    y.extend(v);
+    Frame {
+        number: 1,
+        width: w as u32,
+        height: h as u32,
+        aspect: w as f32 / h as f32,
+        data: y,
+    }
+}
+
+fn player(t: &Torrent, scene: &str, format: Option<TextureFormat>) -> Playback {
+    let new = |t, percent| {
+        let mut volume = Volume::default();
+        volume.percent = percent;
+        Playback::new(t, 0, volume, None, format)
+    };
+    let mut p = new(t, 80);
+    let track = |id, name: &str| Track {
+        id,
+        name: name.into(),
+    };
+    p.view = View {
+        state: State::Playing,
+        position: Duration::from_secs(1_994),
+        length: Duration::from_secs(5_348),
+        sounds: vec![track(-1, "Disable"), track(1, "English"), track(2, "Dutch")],
+        sound: 1,
+        subtitles: vec![track(-1, "Disable"), track(3, "English")],
+        subtitle: 3,
+        frame: Some(Arc::new(picture())),
+        waiting_since: None,
+    };
+    p.name = "Sintel.2010.4K.mkv".into();
+    match scene {
+        "player" => {
+            p.volume.percent = 135;
+            p.volume.changed = Some(Instant::now());
+        }
+        "player_waiting" => {
+            p.view.waiting_since = Instant::now().checked_sub(Duration::from_secs(2));
+            p.paused = true;
+        }
+        _ => {
+            let mut music = t.clone();
+            let mut files = (*music.files).clone();
+            files[0].path = "01 First song.flac".into();
+            music.files = Arc::new(files);
+            let view = View {
+                frame: None,
+                subtitles: Vec::new(),
+                sounds: Vec::new(),
+                state: State::Paused,
+                ..p.view
+            };
+            p = new(&music, 80);
+            p.view = view;
+        }
+    }
+    p
+}
+
 struct Preview {
     app: App,
+    player: Option<Playback>,
+    format: Option<TextureFormat>,
     out: PathBuf,
     scene: usize,
     frame: u32,
 }
 
-const SCENES: [&str; 11] = [
+const SCENES: [&str; 14] = [
+    "player",
+    "player_waiting",
+    "player_music",
     "main",
     "files",
     "peers",
@@ -255,6 +370,9 @@ impl Preview {
             _ => Tab::Overview,
         };
         app.dialog = None;
+        self.player = SCENES[self.scene]
+            .starts_with("player")
+            .then(|| player(&app.snapshot.torrents[1], SCENES[self.scene], self.format));
         match SCENES[self.scene] {
             "add" => app.dialog = Some(Dialog::Add(AddDialog::ask())),
             "choose" => app.dialog = Some(Dialog::Add(AddDialog::Choose(Box::new(draft())))),
@@ -299,10 +417,14 @@ impl eframe::App for Preview {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.format = frame.wgpu_render_state().map(|s| s.target_format);
         if self.frame == 0 {
             self.set_scene();
         }
-        self.app.ui(ui, frame);
+        match &mut self.player {
+            Some(player) => player.show(ui),
+            None => self.app.ui(ui, frame),
+        }
         self.frame += 1;
         let ctx = ui.ctx();
         if self.frame == 20 {
@@ -350,6 +472,8 @@ fn main() -> eframe::Result {
             };
             Ok(Box::new(Preview {
                 app: App::new(None, PathBuf::new(), settings),
+                player: None,
+                format: None,
                 out,
                 scene: 0,
                 frame: 0,

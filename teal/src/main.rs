@@ -2,7 +2,7 @@
 // No console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use eframe::egui;
 use teal::{
     engine::Engine,
@@ -24,24 +24,18 @@ fn full_path(argument: String) -> String {
 fn run() -> Result<()> {
     let data = settings::data_dir()?;
     let argument = std::env::args().nth(1).map(full_path).unwrap_or_default();
-    // Two copies using the same torrent list would damage it.
-    let lock =
-        std::fs::File::create(data.join("lock")).context("Could not open the app data folder")?;
-    if lock.try_lock().is_err() {
+    let Some(_lock) = settings::lock(&data)? else {
         return settings::send_request(&data, &argument);
-    }
+    };
     let file = data.join("settings.json");
     let settings = settings::load_settings(&file)?;
     let _ = settings::take_request(&file);
+    settings::take_quit(&file);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Teal")
-            .with_icon(egui::IconData {
-                rgba: icon::rgba(64),
-                width: 64,
-                height: 64,
-            })
+            .with_icon(icon::data())
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([900.0, 560.0]),
         ..Default::default()

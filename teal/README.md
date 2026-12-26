@@ -12,19 +12,35 @@ cargo run --release
 The finished program is `target\release\teal.exe`. You can pass it a magnet link or a torrent file.
 Closing the window keeps it running in the tray. Starting it again brings the window back.
 
+The player needs some files from VLC. This gets them once (145 MB download, 42 MB kept):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File player\get-vlc.ps1
+```
+
+Play only works in the packaged program below, where those files sit in `player` next to `Teal.exe`.
+
 ## Share it with friends
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File package.ps1
 ```
 
-This makes `dist\Teal.zip` with the program, a short guide and the licences. The program is not
-signed, so Windows warns about it on other PCs. There is no automatic update.
+This makes two files. Neither is signed, so Windows warns about them on other PCs. There is no
+automatic update, but a newer installer updates an older copy.
+
+* `dist\Teal-Setup-<version>.exe` installs Teal for one Windows account, without administrator
+  rights. It closes a running Teal first, and either replaces all files or none. Removing Teal in
+  Windows Settings keeps the downloads. It also keeps the settings, unless you choose otherwise.
+* `dist\Teal-<version>.zip` is the same program without an installer.
 
 ## Make it yours
 
 * Colours, sizes and fonts: `src/ui/theme.rs`
 * Window and dialogs: `src/ui/mod.rs` and `src/ui/add.rs`
+* Player window: `src/ui/player.rs`
+* Installer: `installer/src/ui.rs`, with pictures from
+  `cargo run -p teal-setup --example preview -- pictures`
 * App icon: `src/ui/icon.rs`, then `cargo run --example icon`
 * Pictures of every screen, with sample data: `cargo run --example preview -- pictures`
 
@@ -36,7 +52,12 @@ signed, so Windows warns about it on other PCs. There is no automatic update.
   checked in the same way.
 * Files that can run code start unselected, and disguised ones such as `film.mp4.exe` are pointed out.
 * Windows is told that new files came from the internet, so SmartScreen checks programs.
-* Teal opens folders, but never a downloaded file.
+* Films and music are read by a separate program, `teal-player.exe`, that Windows keeps in a sandbox.
+  It can't reach the internet, your files or other programs, and gets no file names. Teal checks
+  every picture and request it sends. A test tries to get out of this sandbox in nine ways.
+* Only the VLC files that playing needs are included. Everything for network streams, discs,
+  scripts and playlists is left out.
+* Outside its player, Teal opens folders but never a downloaded file.
 * Existing files are not overwritten unless you ask for it.
 * Tracker addresses that point to this PC or the home network are removed.
 * There is no remote control, telemetry, update check or web content.
@@ -58,12 +79,21 @@ signed, so Windows warns about it on other PCs. There is no automatic update.
 * Know for certain who uses a VPN. The label comes from public lists of address ranges, which are
   never complete. "Datacenter" can also mean a VPN or a rented server.
 * Show everyone in a torrent. The Peers tab lists the people you are connected to.
-* Change the file selection or names after a torrent is added.
+* Rename files or folders after a torrent is added.
+* Update VLC by itself. When VLC fixes a security problem, change the version and checksum in
+  `player/get-vlc.ps1` and make a new package.
+* Show HDR films with their full colours, or use subtitles from a separate file.
 
 ## Test
 
 ```powershell
-cargo test
+cargo test --workspace
+```
+
+These play small films in the real sandbox, and need the VLC files. One plays a soft tone:
+
+```powershell
+cargo test -p teal-player --test playback -- --ignored --test-threads=1
 ```
 
 The download tests run between two clients on this PC and do not use the internet. Two more checks
@@ -77,6 +107,7 @@ $env:TEAL_TEST_TORRENT = "some.torrent"; cargo test --test public -- --ignored
 ## Thanks to
 
 * librqbit, Apache-2.0. `vendor/librqbit` is a copy with small changes, listed in its `TEAL.md`.
+* [VLC](https://www.videolan.org) 3.0.24 by VideoLAN, LGPL 2.1 or later. Not part of this repository.
 * IP Geolocation by [DB-IP](https://db-ip.com), CC BY 4.0. Downloaded by the app, not included.
 * VPN and datacenter lists by [X4BNet](https://github.com/X4BNet/lists_vpn). Also not included.
 * Font: Hanken Grotesk, under the SIL Open Font License (`assets/OFL.txt`).

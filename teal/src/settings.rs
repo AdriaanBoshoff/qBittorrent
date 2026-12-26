@@ -62,14 +62,18 @@ impl Default for Settings {
 }
 
 /// Where settings and the torrent list are kept. TEAL_DATA_DIR overrides it.
-pub fn data_dir() -> Result<PathBuf> {
-    let dir = match std::env::var_os("TEAL_DATA_DIR") {
+pub fn data_path() -> Result<PathBuf> {
+    Ok(match std::env::var_os("TEAL_DATA_DIR") {
         Some(dir) => PathBuf::from(dir),
         None => directories::ProjectDirs::from("", "", "Teal")
             .context("Windows did not report a folder for app data.")?
             .data_local_dir()
             .to_owned(),
-    };
+    })
+}
+
+pub fn data_dir() -> Result<PathBuf> {
+    let dir = data_path()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("Could not create {}", dir.display()))?;
     Ok(dir)
 }
@@ -104,6 +108,36 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 const REQUEST: &str = "open.json";
+const QUIT: &str = "quit";
+
+/// Everything Teal keeps in its data folder.
+pub const DATA_FILES: [&str; 8] = [
+    "settings.json",
+    "layouts.json",
+    "uploaded.json",
+    "usage.json",
+    REQUEST,
+    QUIT,
+    "session",
+    "ip-details",
+];
+
+/// Two copies using the same torrent list would damage it, so one holds this lock.
+/// Gives nothing while another copy runs.
+pub fn lock(data_dir: &Path) -> Result<Option<std::fs::File>> {
+    let file = std::fs::File::create(data_dir.join("lock"))
+        .context("Could not open the app data folder")?;
+    Ok(file.try_lock().is_ok().then_some(file))
+}
+
+/// Asks the running copy of Teal to quit, for the installer. Version 0.2.0 and older ignore it.
+pub fn send_quit(data_dir: &Path) -> Result<()> {
+    std::fs::write(data_dir.join(QUIT), []).context("Could not ask Teal to quit")
+}
+
+pub fn take_quit(settings_file: &Path) -> bool {
+    std::fs::remove_file(settings_file.with_file_name(QUIT)).is_ok()
+}
 
 /// Asks the running copy of Teal to show its window and open `what`, which may be empty.
 pub fn send_request(data_dir: &Path, what: &str) -> Result<()> {
@@ -129,6 +163,19 @@ mod tests {
         send_request(dir.path(), "magnet:?x").unwrap();
         assert_eq!(take_request(&settings).as_deref(), Some("magnet:?x"));
         assert_eq!(take_request(&settings), None);
+    }
+
+    #[test]
+    fn one_copy_runs_and_can_be_asked_to_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = lock(dir.path()).unwrap();
+        assert!(first.is_some() && lock(dir.path()).unwrap().is_none());
+        drop(first);
+        assert!(lock(dir.path()).unwrap().is_some());
+        let settings = dir.path().join("settings.json");
+        assert!(!take_quit(&settings));
+        send_quit(dir.path()).unwrap();
+        assert!(take_quit(&settings) && !take_quit(&settings));
     }
 
     #[test]

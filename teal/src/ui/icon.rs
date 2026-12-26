@@ -1,7 +1,8 @@
 //! The app icon, drawn in code: an arrow that goes down to a waterline.
 
 use super::theme::{PANEL, TEAL};
-use eframe::egui::Color32;
+use eframe::egui::{Color32, IconData};
+use std::sync::{Arc, LazyLock};
 
 fn color(x: f32, y: f32) -> Option<Color32> {
     // Everything is measured on a square from 0 to 1.
@@ -18,6 +19,18 @@ fn color(x: f32, y: f32) -> Option<Color32> {
     let head = (0.40..0.63).contains(&y) && off < 0.63 - y;
     let water = (0.72..0.82).contains(&y) && off < 0.29;
     Some(if shaft || head || water { TEAL } else { PANEL })
+}
+
+/// For window title bars and the taskbar.
+pub fn data() -> Arc<IconData> {
+    static DATA: LazyLock<Arc<IconData>> = LazyLock::new(|| {
+        Arc::new(IconData {
+            rgba: rgba(64),
+            width: 64,
+            height: 64,
+        })
+    });
+    DATA.clone()
 }
 
 /// Pixels as red, green, blue and opacity, without premultiplying.

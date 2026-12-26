@@ -1,28 +1,45 @@
-# Builds Teal and puts everything a friend needs into dist\Teal.zip.
+# Builds Teal and its installer, dist\Teal-Setup-<version>.exe. The same files are also
+# in dist\Teal-<version>.zip, for use without installing.
 # Run with: powershell -ExecutionPolicy Bypass -File package.ps1
 
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $env:Path += ";$env:USERPROFILE\.cargo\bin"
 
+if (-not (Test-Path player\vlc\libvlc.dll)) { throw 'Run player\get-vlc.ps1 first.' }
+
 # A separate folder, so this also works while Teal is running from target\release.
-cargo build --release --locked --target-dir target\package
+cargo build --release --locked --target-dir target\package -p teal -p teal-player -p teal-setup --bins
+if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
+cargo build --release --locked --target-dir target\package -p teal-setup --example pack
 if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
 
-$out = 'dist\Teal'
+$metadata = cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | Out-String | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'Could not list the libraries.' }
+$version = ($metadata.packages | Where-Object name -eq 'teal').version
+$out = "dist\Teal-$version"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item target\package\release\teal.exe "$out\Teal.exe"
+Copy-Item -Recurse player\vlc "$out\player"
+Copy-Item target\package\release\teal-player.exe "$out\player"
+Copy-Item player\LGPL-2.1.txt "$out\player\VLC licence.txt"
+@'
+The files in this folder, except teal-player.exe, are an unchanged part of VLC media
+player 3.0.24 by VideoLAN and the VLC authors. Their licence is in "VLC licence.txt".
+You may replace them with your own version.
+
+Source code: https://download.videolan.org/pub/videolan/vlc/3.0.24/
+Package they come from: https://www.nuget.org/packages/VideoLAN.LibVLC.Windows/3.0.24
+'@ | Set-Content -Encoding UTF8 "$out\player\About VLC.txt"
 
 # The licences of the libraries ask for their text to travel with the program.
-$metadata = cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | Out-String | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0) { throw 'Could not list the libraries.' }
 $text = New-Object System.Text.StringBuilder
 [void]$text.AppendLine('Teal is built with these open source libraries.')
 [void]$text.AppendLine('')
 [void]$text.AppendLine('Font: Hanken Grotesk')
 [void]$text.AppendLine([IO.File]::ReadAllText("$PSScriptRoot\assets\OFL.txt"))
-foreach ($package in ($metadata.packages | Where-Object name -ne 'teal' | Sort-Object name, version)) {
+foreach ($package in ($metadata.packages | Where-Object name -notin 'teal', 'teal-player', 'teal-setup' | Sort-Object name, version)) {
     [void]$text.AppendLine(('=' * 78))
     [void]$text.AppendLine("$($package.name) $($package.version), licence: $($package.license)")
     [void]$text.AppendLine("$($package.repository)")
@@ -43,6 +60,9 @@ Teal, a small BitTorrent client
 3. If the Windows firewall asks, you can choose Cancel. Downloads still work, but fewer
    people can connect to you.
 
+Play opens films and music, also while they are still downloading. Keep the player
+folder next to Teal.exe for that.
+
 Closing the window keeps Teal running next to the clock. Right-click its icon to quit.
 
 Good to know
@@ -52,5 +72,15 @@ Good to know
 * Settings and the torrent list are kept in %LOCALAPPDATA%\Teal.
 '@ | Set-Content -Encoding UTF8 "$out\Read me.txt"
 
-Compress-Archive -Path $out -DestinationPath dist\Teal.zip -Force
-Get-FileHash dist\Teal.zip -Algorithm SHA256 | Format-List Hash, Path
+Compress-Archive -Path $out -DestinationPath "$out.zip" -Force
+
+# The installer carries its files at its own end. Without them it is the uninstaller.
+$files = 'target\package\files'
+if (Test-Path $files) { Remove-Item -Recurse -Force $files }
+Copy-Item -Recurse $out $files
+Remove-Item "$files\Read me.txt"
+Copy-Item target\package\release\teal-setup.exe "$files\Uninstall.exe"
+$setup = "dist\Teal-Setup-$version.exe"
+target\package\release\examples\pack.exe target\package\release\teal-setup.exe $files $version $setup
+if ($LASTEXITCODE -ne 0) { throw 'Could not make the installer.' }
+Get-FileHash $setup, "$out.zip" -Algorithm SHA256 | Format-List Hash, Path

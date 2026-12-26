@@ -1,14 +1,18 @@
 //! The window. It only draws; downloading happens in the engine.
 
 pub mod add;
+mod files;
 pub mod icon;
 pub mod parts;
 pub mod peers;
+pub mod player;
 pub mod theme;
 pub mod tray;
+mod tree;
+mod video;
 
 use crate::{
-    engine::{Command, Engine, Event, HISTORY, Health, Snapshot, Status, Torrent},
+    engine::{Command, Engine, Event, HISTORY, Health, Snapshot, Status, Torrent, Usage},
     settings::{self, Settings, Sharing},
 };
 use add::{Action, AddDialog, Draft};
@@ -18,7 +22,11 @@ use eframe::egui::{
     ViewportCommand, WidgetInfo, pos2, vec2,
 };
 use parts::*;
-use std::path::{Path, PathBuf};
+use player::{Playback, Volume};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 use theme::*;
 use tray::{Tray, TrayAction};
 
@@ -101,10 +109,15 @@ pub struct App {
     sort: Option<(Column, bool)>,
     pub selected: Option<String>,
     pub tab: Tab,
+    files: files::FilesTab,
     peer_sort: Option<(peers::Column, bool)>,
     /// The torrent whose peers the engine was asked to list.
     watching: Option<String>,
     pub dialog: Option<Dialog>,
+    pub playback: Option<player::Shared>,
+    volume: Volume,
+    /// How the window stores colours, for drawing films.
+    target_format: Option<eframe::wgpu::TextureFormat>,
     /// Kept while a torrent is being added, to return to it if that fails.
     adding: Option<Box<Draft>>,
     notice: Option<String>,
@@ -125,9 +138,13 @@ impl App {
             sort: None,
             selected: None,
             tab: Tab::Overview,
+            files: Default::default(),
             peer_sort: None,
             watching: None,
             dialog: None,
+            playback: None,
+            volume: Volume::default(),
+            target_format: None,
             adding: None,
             notice: None,
             tray: None,
@@ -211,11 +228,58 @@ impl App {
         }
     }
 
+    /// Plays one file in the player's window. An open window is used again.
+    pub fn play(&mut self, ctx: &Context, t: &Torrent, file: usize) {
+        let old = self.close_player();
+        let link = self.engine.as_ref().map(|e| e.link.clone());
+        let mut playback = Playback::new(t, file, self.volume.clone(), link, self.target_format);
+        playback.full_screen = old;
+        playback.start(ctx, std::time::Duration::ZERO);
+        self.playback = Some(Arc::new(Mutex::new(playback)));
+        ctx.send_viewport_cmd_to(player::window_id(), ViewportCommand::Focus);
+    }
+
+    /// Returns whether it was in full screen.
+    fn close_player(&mut self) -> bool {
+        let Some(playback) = self.playback.take() else {
+            return false;
+        };
+        let mut playback = playback.lock().unwrap();
+        self.volume = playback.volume.clone();
+        playback.stop();
+        playback.full_screen
+    }
+
+    /// Keeps the player up to date with its torrent.
+    fn check_player(&mut self, ctx: &Context) {
+        let Some(playback) = &self.playback else {
+            return;
+        };
+        let mut p = playback.lock().unwrap();
+        let t = self.snapshot.torrents.iter().find(|t| t.id == p.torrent);
+        p.paused = t.is_some_and(|t| t.status == Status::Paused);
+        let selected = t.is_some_and(|t| t.files.get(p.file).is_some_and(|f| f.wanted));
+        let closed = p.closed;
+        drop(p);
+        if closed || !selected {
+            self.close_player();
+            ctx.send_viewport_cmd_to(player::window_id(), ViewportCommand::Visible(false));
+        }
+        if !closed && !selected {
+            self.notice = Some("The player closed, because its file is no longer selected.".into());
+        }
+    }
+
     fn show_window(&mut self, ctx: &Context) {
         self.hidden = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    fn quit(&mut self, ctx: &Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
     /// Closing, the tray icon, and requests from a second start of Teal.
@@ -228,11 +292,11 @@ impl App {
         for action in actions {
             match action {
                 TrayAction::Open => self.show_window(ctx),
-                TrayAction::Quit => {
-                    self.quitting = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
+                TrayAction::Quit => self.quit(ctx),
             }
+        }
+        if settings::take_quit(&self.settings_file) {
+            self.quit(ctx);
         }
         if let Some(what) = settings::take_request(&self.settings_file) {
             self.show_window(ctx);
@@ -418,6 +482,32 @@ impl App {
         });
     }
 
+    fn status_bar(&self, ui: &mut Ui) {
+        let s = &self.snapshot;
+        let sum = |f: fn(&Torrent) -> u64| s.torrents.iter().map(f).sum::<u64>();
+        let pair = |usage: Usage| format!("{} down, {} up", size(usage.down), size(usage.up));
+        let speeds = format!(
+            "{}/s down, {}/s up",
+            size(sum(|t| t.down)),
+            size(sum(|t| t.up))
+        );
+        ui.horizontal_centered(|ui| {
+            ui.label(dim(concat!("Teal ", env!("CARGO_PKG_VERSION"))).small());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (name, value) in [
+                    ("All time", pair(s.all_time)),
+                    ("This session", pair(s.session)),
+                    ("Speed", speeds),
+                ] {
+                    ui.label(RichText::new(value).small().color(TEXT));
+                    ui.label(dim(name).small());
+                    ui.add_space(18.0);
+                }
+            });
+        });
+    }
+
     fn toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             if primary(ui, "Add torrent", true).clicked() {
@@ -495,6 +585,13 @@ impl App {
                             .clicked()
                         {
                             self.toggle(t);
+                            ui.close();
+                        }
+                        if let Some(file) = player::main_file(t)
+                            && ui.button("Play").clicked()
+                        {
+                            let ctx = ui.ctx().clone();
+                            self.play(&ctx, t, file);
                             ui.close();
                         }
                         if ui.button("Open folder").clicked() {
@@ -601,6 +698,12 @@ impl App {
                 if secondary(ui, "Open folder", true).clicked() {
                     self.open_folder(&t.folder);
                 }
+                if let Some(file) = player::main_file(t)
+                    && primary(ui, "Play", true).clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.play(&ctx, t, file);
+                }
                 for (tab, name) in [
                     (Tab::Files, "Files"),
                     (Tab::Peers, "Peers"),
@@ -617,7 +720,17 @@ impl App {
         });
         ui.add_space(4.0);
         match self.tab {
-            Tab::Files => return files(ui, t),
+            Tab::Files => {
+                match self.files.show(ui, t) {
+                    Some(files::Action::Send(command)) => self.send(command),
+                    Some(files::Action::Play(file)) => {
+                        let ctx = ui.ctx().clone();
+                        self.play(&ctx, t, file);
+                    }
+                    None => {}
+                }
+                return;
+            }
             Tab::Peers => {
                 if peers::show(ui, t, &self.snapshot, &mut self.peer_sort) {
                     self.settings.ip_details = true;
@@ -977,41 +1090,6 @@ fn state(t: &Torrent) -> String {
     }
 }
 
-fn files(ui: &mut Ui, t: &Torrent) {
-    ui.spacing_mut().item_spacing.y = 0.0;
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show_rows(ui, 30.0, t.files.len(), |ui, range| {
-            for i in range {
-                let file = &t.files[i];
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-                let (name, rest) = rect.split_left_right_at_fraction(0.66);
-                let (bar, bytes) = rest.split_left_right_at_fraction(0.62);
-                let color = if file.wanted { TEXT } else { TEXT_DIM };
-                cell(
-                    ui,
-                    name.with_max_x(name.right() - 16.0),
-                    RichText::new(&file.path).color(color),
-                );
-                if file.wanted {
-                    let have = t.file_have.get(i).copied().unwrap_or(0);
-                    let fraction = if file.len == 0 {
-                        1.0
-                    } else {
-                        have as f32 / file.len as f32
-                    };
-                    cell_ui(ui, bar, |ui| {
-                        progress(ui, bar.width() - 24.0, fraction, TEAL)
-                    });
-                } else {
-                    cell(ui, bar, dim("Skipped"));
-                }
-                cell(ui, bytes, dim(size(file.len)));
-            }
-        });
-}
-
 fn graph(ui: &mut Ui, t: &Torrent) {
     let height = ui.available_height().clamp(40.0, 110.0);
     let (rect, response) =
@@ -1068,11 +1146,12 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.handle_events();
         self.window_events(ctx);
+        self.check_player(ctx);
         // Also looks for requests while the engine is offline.
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.dialog.is_none() {
             let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
@@ -1083,7 +1162,17 @@ impl eframe::App for App {
                 self.dialog = Some(Dialog::Add(AddDialog::ask()));
             }
         }
+        self.target_format = frame.wgpu_render_state().map(|s| s.target_format);
+        if let Some(playback) = &self.playback {
+            player::window(&ctx, playback);
+        }
         let panel = |fill, margin| Frame::new().fill(fill).inner_margin(margin);
+        Panel::bottom("status")
+            .exact_size(32.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(panel(SIDEBAR, Margin::symmetric(16, 0)))
+            .show(ui, |ui| self.status_bar(ui));
         Panel::left("sidebar")
             .exact_size(220.0)
             .resizable(false)
@@ -1130,6 +1219,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.close_player();
         if let Some(engine) = &mut self.engine {
             engine.stop();
         }

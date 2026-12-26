@@ -6,6 +6,7 @@ use crate::{
     safety::{self, Review},
     settings::{self, Settings, Sharing},
     storage::{Layout, Layouts, SafeStorageFactory},
+    stream,
 };
 use anyhow::{Context, Result, bail, ensure};
 use librqbit::{
@@ -13,8 +14,9 @@ use librqbit::{
     ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
     api::TorrentIdOrHash, limits::LimitsConfig, storage::StorageFactoryExt,
 };
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::{Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -52,6 +54,18 @@ pub enum Command {
         id: String,
         delete_files: bool,
     },
+    /// Starts or stops downloading some files of a torrent.
+    Select {
+        id: String,
+        files: Vec<usize>,
+        on: bool,
+    },
+    /// Reads one file for the player.
+    Read {
+        id: String,
+        file: usize,
+        requests: stream::Requests,
+    },
     /// Lists the peers of one torrent in the snapshot, or of none.
     Watch(Option<String>),
     Apply(Settings),
@@ -79,6 +93,8 @@ pub struct FileRow {
     pub path: String,
     pub len: u64,
     pub wanted: bool,
+    /// Filler between files. It is never saved or shown.
+    pub padding: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -149,8 +165,30 @@ pub enum Health {
     Failed(String),
 }
 
+/// Bytes received from and sent to other people.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    pub down: u64,
+    pub up: u64,
+}
+
+impl std::ops::Add for Usage {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            down: self.down.saturating_add(other.down),
+            up: self.up.saturating_add(other.up),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Snapshot {
+    /// Since Teal was started.
+    pub session: Usage,
+    pub all_time: Usage,
     pub health: Health,
     pub torrents: Vec<Torrent>,
     /// The torrent that `peers` belongs to.
@@ -159,8 +197,29 @@ pub struct Snapshot {
     pub geo: GeoState,
 }
 
+/// Sends commands to the engine, also from another window.
+#[derive(Clone)]
+pub struct Link(UnboundedSender<Command>);
+
+impl Link {
+    pub fn send(&self, command: Command) {
+        let _ = self.0.send(command);
+    }
+
+    /// Opens a file of a torrent for the player, finished or not.
+    pub fn read(&self, id: &str, file: usize) -> (stream::Reader, stream::Open) {
+        let (requests, reader, open) = stream::channel();
+        self.send(Command::Read {
+            id: id.to_owned(),
+            file,
+            requests,
+        });
+        (reader, open)
+    }
+}
+
 pub struct Engine {
-    commands: UnboundedSender<Command>,
+    pub link: Link,
     pub events: mpsc::Receiver<Event>,
     snapshot: Arc<Mutex<Snapshot>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -193,7 +252,7 @@ impl Engine {
                 runtime.shutdown_timeout(Duration::from_secs(3));
             })?;
         Ok(Self {
-            commands,
+            link: Link(commands),
             events,
             snapshot,
             thread: Some(thread),
@@ -201,7 +260,7 @@ impl Engine {
     }
 
     pub fn send(&self, command: Command) {
-        let _ = self.commands.send(command);
+        self.link.send(command);
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -316,14 +375,42 @@ async fn open_session(
     Ok(session)
 }
 
+const UPLOADED: &str = "uploaded.json";
+const USAGE: &str = "usage.json";
+
 /// Upload totals survive restarts; the library only counts the current run.
 #[derive(Default)]
 struct Totals {
     total: HashMap<String, u64>,
     last: HashMap<String, u64>,
+    /// Everything before this start of Teal.
+    before: Usage,
+    /// This start, without the library session that runs now.
+    earlier: Usage,
+    now: Usage,
 }
 
 impl Totals {
+    fn session(&self) -> Usage {
+        self.earlier + self.now
+    }
+
+    fn all_time(&self) -> Usage {
+        self.before + self.session()
+    }
+
+    /// The library starts counting from zero again.
+    fn new_session(&mut self) {
+        self.last.clear();
+        self.earlier = self.session();
+        self.now = Usage::default();
+    }
+
+    fn save(&self, data_dir: &Path) {
+        let _ = settings::save(&data_dir.join(UPLOADED), &self.total);
+        let _ = settings::save(&data_dir.join(USAGE), &self.all_time());
+    }
+
     fn update(&mut self, id: &str, now: u64) -> u64 {
         let last = self.last.insert(id.to_owned(), now).unwrap_or(0);
         let total = self.total.entry(id.to_owned()).or_default();
@@ -338,9 +425,20 @@ async fn run(
     mut commands: UnboundedReceiver<Command>,
     out: Output,
 ) {
-    let totals_file = data_dir.join("uploaded.json");
+    let total: HashMap<String, u64> = settings::load(&data_dir.join(UPLOADED)).unwrap_or_default();
+    let usage_file = data_dir.join(USAGE);
+    let before = if usage_file.exists() {
+        settings::load(&usage_file).unwrap_or_default()
+    } else {
+        // Older versions only counted uploads.
+        Usage {
+            down: 0,
+            up: total.values().sum(),
+        }
+    };
     let mut totals = Totals {
-        total: settings::load(&totals_file).unwrap_or_default(),
+        total,
+        before,
         ..Default::default()
     };
     let layouts = match Layouts::open(data_dir.join("layouts.json")) {
@@ -358,7 +456,7 @@ async fn run(
 
     loop {
         out.health(Health::Starting);
-        totals.last.clear();
+        totals.new_session();
         let session = match open_session(&data_dir, &settings, layouts.clone()).await {
             Ok(session) => session,
             Err(e) => {
@@ -408,7 +506,7 @@ async fn run(
                     worker.refresh(&mut totals, &geo, true).await;
                     ticks += 1;
                     if ticks % 30 == 0 {
-                        let _ = settings::save(&totals_file, &totals.total);
+                        totals.save(&data_dir);
                     }
                 }
                 command = commands.recv() => match command {
@@ -456,7 +554,7 @@ async fn run(
         };
         worker.cancel_review();
         worker.refresh(&mut totals, &geo, false).await;
-        let _ = settings::save(&totals_file, &totals.total);
+        totals.save(&data_dir);
         worker.session.stop().await;
         if !restart {
             return;
@@ -551,6 +649,8 @@ impl Worker {
                 Ok(t) => self.session.unpause(&t).await,
                 Err(e) => Err(e),
             },
+            Command::Select { id, files, on } => self.select(&id, &files, on).await,
+            Command::Read { id, file, requests } => self.read(&id, file, requests),
             Command::Remove { id, delete_files } => self.remove(&id, delete_files, totals).await,
             Command::Apply(_) | Command::Watch(_) | Command::Stop => Ok(()),
         };
@@ -658,6 +758,70 @@ impl Worker {
         }
     }
 
+    async fn select(&mut self, id: &str, files: &[usize], on: bool) -> Result<()> {
+        let torrent = self.find(id)?;
+        let stats = torrent.stats();
+        ensure!(
+            !matches!(stats.state, TorrentStatsState::Initializing { .. }),
+            "Wait until Teal has checked the files."
+        );
+        let layout = self
+            .layouts
+            .get(id)
+            .context("The files of this torrent can't be changed.")?;
+        let rows = file_rows(&torrent, Some(&layout));
+        let old: HashSet<usize> = layout.wanted.iter().copied().collect();
+        let mut wanted = old.clone();
+        for &i in files {
+            let Some(row) = rows.get(i).filter(|r| !r.padding) else {
+                continue;
+            };
+            let have = stats.file_progress.get(i).copied().unwrap_or(0);
+            if on {
+                wanted.insert(i);
+            } else if have < row.len {
+                // Finished files stay. There is nothing left to stop.
+                wanted.remove(&i);
+            }
+        }
+        if wanted == old {
+            return Ok(());
+        }
+        ensure!(
+            !wanted.is_empty(),
+            "Keep at least one file selected. To stop the download, pause or remove the torrent."
+        );
+        let sorted = |set: &HashSet<usize>| {
+            let mut list: Vec<usize> = set.iter().copied().collect();
+            list.sort_unstable();
+            list
+        };
+        self.layouts.select(id, sorted(&wanted))?;
+        if let Err(e) = self.session.update_only_files(&torrent, &wanted).await {
+            self.layouts.select(id, sorted(&old))?;
+            return Err(e);
+        }
+        self.files.remove(id);
+        // It had stopped because it was done, and now there is more to do.
+        let stopped = matches!(stats.state, TorrentStatsState::Paused) && stats.finished;
+        if stopped && !torrent.stats().finished {
+            self.session.unpause(&torrent).await?;
+        }
+        Ok(())
+    }
+
+    fn read(&self, id: &str, file: usize, requests: stream::Requests) -> Result<()> {
+        let torrent = self.find(id)?;
+        // Reading a file downloads it, so a skipped one stays closed.
+        let rows = file_rows(&torrent, self.layouts.get(id).as_ref());
+        ensure!(
+            rows.get(file).is_some_and(|f| f.wanted),
+            "Select this file in the Files tab first."
+        );
+        tokio::spawn(stream::serve(torrent, file, requests));
+        Ok(())
+    }
+
     async fn remove(&mut self, id: &str, delete_files: bool, totals: &mut Totals) -> Result<()> {
         let torrent = self.find(id)?;
         let result = self
@@ -755,7 +919,14 @@ impl Worker {
             ));
         }
         rows.sort_by_key(|(order, _)| std::cmp::Reverse(*order));
+        let counters = self.session.stats_snapshot().counters;
+        totals.now = Usage {
+            down: counters.fetched_bytes,
+            up: counters.uploaded_bytes,
+        };
         let mut s = self.out.snapshot.lock().unwrap();
+        s.session = totals.session();
+        s.all_time = totals.all_time();
         s.torrents = rows.into_iter().map(|(_, t)| t).collect();
         s.peers = peers_now;
         s.watched = self.watched.clone();
@@ -823,6 +994,7 @@ fn file_rows(t: &ManagedTorrent, layout: Option<&Layout>) -> Vec<FileRow> {
                     .and_then(|l| l.paths.get(i).cloned())
                     .unwrap_or_else(|| safety::clean(&f.relative_filename.to_string_lossy())),
                 len: f.len,
+                padding: f.attrs.padding,
                 wanted: !f.attrs.padding && layout.is_none_or(|l| l.wanted.contains(&i)),
             })
             .collect()
@@ -885,5 +1057,6 @@ pub fn plan(
         root: folder.map_or_else(|| download_dir.to_owned(), |f| download_dir.join(f)),
         paths,
         wanted,
+        moving: false,
     })
 }

@@ -1,6 +1,10 @@
 //! The dialog for adding a torrent: choose files, rename them, pick a folder.
 
-use super::{parts::*, theme::*};
+use super::{
+    parts::*,
+    theme::*,
+    tree::{self, Row},
+};
 use crate::{
     engine::{NewTorrent, plan},
     safety::{self, Review},
@@ -8,10 +12,7 @@ use crate::{
 use eframe::egui::{
     self, Align, Key, Label, Layout, Rect, RichText, Role, ScrollArea, Sense, Ui, WidgetInfo, vec2,
 };
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::PathBuf,
-};
+use std::{collections::HashSet, path::PathBuf};
 
 pub enum AddDialog {
     /// Waiting for a magnet link or a file.
@@ -109,18 +110,6 @@ fn ask(ui: &mut Ui, link: &mut String, error: Option<&str>) -> Action {
     action
 }
 
-#[derive(Clone)]
-struct Row {
-    depth: usize,
-    label: String,
-    /// Files below this row, or the one file it is.
-    files: Vec<usize>,
-    /// Which part of the files' paths this row names. None is the torrent's own folder.
-    part: Option<usize>,
-    /// Set for folders. Identifies the folder when it is collapsed.
-    folder: Option<String>,
-}
-
 pub struct Draft {
     review: Review,
     download_dir: String,
@@ -134,19 +123,6 @@ pub struct Draft {
     just_renamed: bool,
     problem: Option<String>,
     pub error: Option<String>,
-}
-
-#[derive(Default)]
-struct Tree {
-    folders: BTreeMap<String, Tree>,
-    files: Vec<usize>,
-}
-
-impl Tree {
-    fn all_files(&self, out: &mut Vec<usize>) {
-        out.extend(&self.files);
-        self.folders.values().for_each(|f| f.all_files(out));
-    }
 }
 
 impl Draft {
@@ -191,36 +167,16 @@ impl Draft {
 
     /// Rebuilds the visible rows and checks the names again.
     fn changed(&mut self) {
-        let mut tree = Tree::default();
-        for (i, path) in self
-            .paths
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !self.review.files[*i].padding)
-        {
-            let mut at = &mut tree;
-            for part in &path[..path.len() - 1] {
-                at = at.folders.entry(part.clone()).or_default();
-            }
-            at.files.push(i);
-        }
-        self.rows.clear();
-        let mut depth = 0;
-        if let Some(folder) = &self.folder {
-            let mut files = Vec::new();
-            tree.all_files(&mut files);
-            self.rows.push(Row {
-                depth,
-                label: folder.clone(),
-                files,
-                part: None,
-                folder: Some(String::new()),
-            });
-            depth = 1;
-        }
-        if !self.collapsed.contains("") {
-            self.add_rows(&tree, depth, 0, "");
-        }
+        let padding = |i: usize| self.review.files[i].padding;
+        self.rows = tree::rows(
+            self.folder.as_deref(),
+            self.paths
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !padding(*i))
+                .map(|(i, path)| (i, path.iter().map(String::as_str).collect())),
+            &self.collapsed,
+        );
         // Checked part by part first: a typed backslash must not create a folder.
         let parts = self
             .paths
@@ -239,34 +195,6 @@ impl Draft {
             })
             .err()
             .map(|e| e.to_string());
-    }
-
-    fn add_rows(&mut self, tree: &Tree, depth: usize, part: usize, parent: &str) {
-        for (name, folder) in &tree.folders {
-            let key = format!("{parent}\\{name}");
-            let mut files = Vec::new();
-            folder.all_files(&mut files);
-            self.rows.push(Row {
-                depth,
-                label: name.clone(),
-                files,
-                part: Some(part),
-                folder: Some(key.clone()),
-            });
-            if !self.collapsed.contains(&key) {
-                self.add_rows(folder, depth + 1, part + 1, &key);
-            }
-        }
-        for &i in &tree.files {
-            let label = self.paths[i][part].clone();
-            self.rows.push(Row {
-                depth,
-                label,
-                files: vec![i],
-                part: Some(part),
-                folder: None,
-            });
-        }
     }
 
     fn show(&mut self, ui: &mut Ui) -> Action {
@@ -428,34 +356,10 @@ impl Draft {
 
         let selected = row.files.iter().filter(|i| self.wanted[**i]).count();
         cell_ui(ui, rect.shrink2(vec2(6.0, 0.0)), |ui| {
-            ui.add_space(row.depth as f32 * 22.0);
+            ui.add_space(row.depth as f32 * tree::INDENT);
             if let Some(key) = &row.folder {
-                let (arrow, toggle) = ui.allocate_exact_size(vec2(16.0, 24.0), Sense::click());
-                let closed = self.collapsed.contains(key);
-                toggle.widget_info(|| {
-                    let verb = if closed { "Expand" } else { "Collapse" };
-                    WidgetInfo::labeled(Role::Button, true, format!("{verb} {}", row.label))
-                });
-                let c = arrow.center();
-                let points = if closed {
-                    vec![
-                        c + vec2(-3.0, -5.0),
-                        c + vec2(3.0, 0.0),
-                        c + vec2(-3.0, 5.0),
-                    ]
-                } else {
-                    vec![
-                        c + vec2(-5.0, -3.0),
-                        c + vec2(0.0, 3.0),
-                        c + vec2(5.0, -3.0),
-                    ]
-                };
-                ui.painter()
-                    .add(egui::Shape::line(points, egui::Stroke::new(1.8, TEXT_DIM)));
-                if toggle.clicked() {
-                    if !self.collapsed.remove(key) {
-                        self.collapsed.insert(key.clone());
-                    }
+                if tree::arrow(ui, self.collapsed.contains(key), &row.label).clicked() {
+                    tree::toggle(&mut self.collapsed, key);
                     changed = true;
                 }
             } else {
