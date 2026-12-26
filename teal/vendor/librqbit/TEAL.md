@@ -1,0 +1,12 @@
+# About this copy
+
+This is librqbit 9.1.0 from <https://github.com/ikatson/rqbit>, licensed under Apache-2.0
+(<https://www.apache.org/licenses/LICENSE-2.0>).
+
+Changes made for Teal:
+
+* `src/torrent_state/live/peer/stats/snapshot.rs`: `PeerStats` also reports `pieces` and `seeder`.
+* Tests, examples, the web interface and the build script were removed.
+
+To update: copy the new version here, apply the first change again, and run `cargo test` in `teal`.
+`cargo audit` can't check this folder, so watch the project's releases for security fixes.

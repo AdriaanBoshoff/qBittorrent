@@ -77,6 +77,7 @@ pub fn apply(ctx: &egui::Context) {
     style.spacing.interact_size.y = 32.0;
     style.spacing.icon_width = 20.0;
     style.spacing.icon_width_inner = 12.0;
+    style.spacing.icon_spacing = 9.0;
     style.spacing.scroll = egui::style::ScrollStyle::thin();
 
     let v = &mut style.visuals;

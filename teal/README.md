@@ -1,6 +1,6 @@
 # Teal
 
-A small BitTorrent client for personal use, written in Rust. It is a new program that takes
+A small BitTorrent client for you and a few friends, written in Rust. It is a new program that takes
 qBittorrent as its example. It does not share code with the C++ project around it.
 
 ## Run
@@ -10,11 +10,22 @@ cargo run --release
 ```
 
 The finished program is `target\release\teal.exe`. You can pass it a magnet link or a torrent file.
+Closing the window keeps it running in the tray. Starting it again brings the window back.
+
+## Share it with friends
+
+```powershell
+powershell -ExecutionPolicy Bypass -File package.ps1
+```
+
+This makes `dist\Teal.zip` with the program, a short guide and the licences. The program is not
+signed, so Windows warns about it on other PCs. There is no automatic update.
 
 ## Make it yours
 
 * Colours, sizes and fonts: `src/ui/theme.rs`
 * Window and dialogs: `src/ui/mod.rs` and `src/ui/add.rs`
+* App icon: `src/ui/icon.rs`, then `cargo run --example icon`
 * Pictures of every screen, with sample data: `cargo run --example preview -- pictures`
 
 ## How it protects you
@@ -29,6 +40,10 @@ The finished program is `target\release\teal.exe`. You can pass it a magnet link
 * Existing files are not overwritten unless you ask for it.
 * Tracker addresses that point to this PC or the home network are removed.
 * There is no remote control, telemetry, update check or web content.
+* Country, provider and VPN details of peers are looked up on your PC. Teal downloads the data only
+  if you turn this on, so no website learns who you connect to.
+* Sharing can stop when a download finishes, or be off completely. "Never share" also refuses
+  uploads while downloading.
 * Router port opening is off by default. If a chosen blocklist can't be read, Teal stays offline.
 
 ## What it can't do
@@ -40,6 +55,9 @@ The finished program is `target\release\teal.exe`. You can pass it a magnet link
   private by their maker never use it.
 * Check host names of trackers for local addresses. Only addresses written as numbers and
   well-known local names are removed.
+* Know for certain who uses a VPN. The label comes from public lists of address ranges, which are
+  never complete. "Datacenter" can also mean a VPN or a rented server.
+* Show everyone in a torrent. The Peers tab lists the people you are connected to.
 * Change the file selection or names after a torrent is added.
 
 ## Test
@@ -48,6 +66,17 @@ The finished program is `target\release\teal.exe`. You can pass it a magnet link
 cargo test
 ```
 
-The download tests run between two clients on this PC and do not use the internet.
+The download tests run between two clients on this PC and do not use the internet. Two more checks
+do, and only run when asked:
 
-Font: Hanken Grotesk, under the SIL Open Font License (`assets/OFL.txt`).
+```powershell
+cargo test --lib -- --ignored
+$env:TEAL_TEST_TORRENT = "some.torrent"; cargo test --test public -- --ignored
+```
+
+## Thanks to
+
+* librqbit, Apache-2.0. `vendor/librqbit` is a copy with small changes, listed in its `TEAL.md`.
+* IP Geolocation by [DB-IP](https://db-ip.com), CC BY 4.0. Downloaded by the app, not included.
+* VPN and datacenter lists by [X4BNet](https://github.com/X4BNet/lists_vpn). Also not included.
+* Font: Hanken Grotesk, under the SIL Open Font License (`assets/OFL.txt`).

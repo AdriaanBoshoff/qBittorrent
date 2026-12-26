@@ -1,0 +1,220 @@
+//! The Peers tab: who this PC is connected to for the selected torrent.
+
+use super::{header, parts::*, theme::*, widths};
+use crate::{
+    engine::{Peer, Snapshot, Status, Torrent},
+    geo::{GeoState, Network},
+};
+use eframe::egui::{Align, Label, Layout, RichText, Role, ScrollArea, Sense, Ui, WidgetInfo, vec2};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Column {
+    Address,
+    Role,
+    Country,
+    Provider,
+    Network,
+    Client,
+    Down,
+    Up,
+}
+
+const PLAIN: [(Column, &str, f32); 5] = [
+    (Column::Address, "Address", 0.26),
+    (Column::Role, "Role", 0.22),
+    (Column::Client, "Program", 0.26),
+    (Column::Down, "Down", 0.13),
+    (Column::Up, "Up", 0.13),
+];
+
+const DETAILED: [(Column, &str, f32); 8] = [
+    (Column::Address, "Address", 0.14),
+    (Column::Role, "Role", 0.14),
+    (Column::Country, "Country", 0.13),
+    (Column::Provider, "Provider", 0.17),
+    (Column::Network, "Network", 0.10),
+    (Column::Client, "Program", 0.14),
+    (Column::Down, "Down", 0.09),
+    (Column::Up, "Up", 0.09),
+];
+
+fn role(p: &Peer) -> String {
+    if p.seeding {
+        "Seeding".into()
+    } else {
+        format!("Downloading, {}%", (p.progress * 100.0).floor())
+    }
+}
+
+fn network(p: &Peer) -> &'static str {
+    match p.details.as_ref().and_then(|d| d.network) {
+        Some(Network::Vpn) => "VPN",
+        Some(Network::Datacenter) => "Datacenter",
+        Some(Network::Local) => "Local",
+        None => "",
+    }
+}
+
+fn text(p: &Peer, column: Column) -> String {
+    let details = p.details.as_ref();
+    match column {
+        Column::Address => p.address.ip().to_string(),
+        Column::Role => role(p),
+        Column::Country => details.map_or_else(String::new, |d| d.country.clone()),
+        Column::Provider => details.map_or_else(String::new, |d| d.provider.clone()),
+        Column::Network => network(p).into(),
+        Column::Client => p.client.clone(),
+        Column::Down => speed(p.down),
+        Column::Up => speed(p.up),
+    }
+}
+
+fn sort(peers: &mut [Peer], order: Option<(Column, bool)>) {
+    // Addresses decide between equals, so rows don't jump around.
+    peers.sort_by_key(|p| (!p.seeding, p.address));
+    let Some((column, descending)) = order else {
+        return;
+    };
+    match column {
+        Column::Address => peers.sort_by_key(|p| p.address),
+        Column::Role => peers.sort_by(|a, b| {
+            (b.seeding, b.progress)
+                .partial_cmp(&(a.seeding, a.progress))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }),
+        Column::Down => peers.sort_by_key(|p| p.down),
+        Column::Up => peers.sort_by_key(|p| p.up),
+        // Unknown values go last.
+        _ => peers.sort_by_cached_key(|p| {
+            let t = text(p, column).to_lowercase();
+            (t.is_empty(), t)
+        }),
+    }
+    if descending {
+        peers.reverse();
+    }
+}
+
+fn hover(p: &Peer) -> String {
+    let mut lines = vec![p.address.to_string()];
+    if let Some(d) = &p.details {
+        lines.extend(
+            [d.provider.clone(), d.country.clone()]
+                .into_iter()
+                .filter(|l| !l.is_empty()),
+        );
+    }
+    if !p.client.is_empty() {
+        lines.push(p.client.clone());
+    }
+    lines.push(format!(
+        "Received {}, sent {}",
+        size(p.received),
+        size(p.sent)
+    ));
+    lines.join("\n")
+}
+
+/// Returns true when the user asks for IP details.
+pub fn show(
+    ui: &mut Ui,
+    t: &Torrent,
+    snapshot: &Snapshot,
+    order: &mut Option<(Column, bool)>,
+) -> bool {
+    let mut wanted = false;
+    let mut peers = if snapshot.watched.as_ref() == Some(&t.id) {
+        snapshot.peers.clone()
+    } else {
+        Vec::new()
+    };
+    sort(&mut peers, *order);
+    let seeding = peers.iter().filter(|p| p.seeding).count();
+
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            match &snapshot.geo {
+                GeoState::Off => {
+                    wanted = secondary(ui, "Show countries and providers", true)
+                        .on_hover_text(
+                            "Downloads about 11 MB. Addresses are then looked up on this PC.",
+                        )
+                        .clicked();
+                }
+                GeoState::Loading => {
+                    ui.label(dim("Downloading IP details…"));
+                }
+                GeoState::Ready => {
+                    // The data's licence asks for this link.
+                    ui.hyperlink_to(
+                        RichText::new("IP Geolocation by DB-IP").small(),
+                        "https://db-ip.com",
+                    );
+                }
+                GeoState::Failed(why) => {
+                    wanted = secondary(ui, "Try again", true)
+                        .on_hover_text(why)
+                        .clicked();
+                    ui.label(RichText::new("No IP details").color(DANGER));
+                }
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                if !peers.is_empty() {
+                    let downloading = peers.len() - seeding;
+                    let count = format!("{seeding} seeding, {downloading} downloading");
+                    ui.add(Label::new(dim(count)).truncate());
+                }
+            });
+        });
+    });
+
+    if peers.is_empty() {
+        ui.label(dim(match t.status {
+            Status::Downloading | Status::Seeding if t.peers > 0 => "Getting the list…",
+            Status::Downloading | Status::Seeding => "Nobody is connected yet.",
+            _ => "Peers are shown while the torrent is running.",
+        }));
+        return wanted;
+    }
+
+    let columns: &[_] = if snapshot.geo == GeoState::Ready {
+        &DETAILED
+    } else {
+        &PLAIN
+    };
+    ui.spacing_mut().item_spacing.y = 0.0;
+    header(ui, "peers", columns, order, 26.0);
+    let right = ui.max_rect().right();
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show_rows(ui, 28.0, peers.len(), |ui, range| {
+            for p in &peers[range] {
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                response.widget_info(|| {
+                    let all: Vec<_> = columns.iter().map(|(c, ..)| text(p, *c)).collect();
+                    WidgetInfo::labeled(Role::Label, true, all.join(", "))
+                });
+                if response.hovered() {
+                    ui.painter().rect_filled(rect, RADIUS, RAISED);
+                }
+                for ((column, ..), rect) in
+                    columns.iter().zip(widths(rect.with_max_x(right), columns))
+                {
+                    let color = match column {
+                        Column::Role if p.seeding => TEAL,
+                        Column::Network if network(p) == "VPN" => WARNING,
+                        _ => TEXT,
+                    };
+                    cell(ui, rect, RichText::new(text(p, *column)).color(color));
+                }
+                response.on_hover_text(hover(p)).context_menu(|ui| {
+                    if ui.button("Copy address").clicked() {
+                        ui.ctx().copy_text(p.address.to_string());
+                        ui.close();
+                    }
+                });
+            }
+        });
+    wanted
+}

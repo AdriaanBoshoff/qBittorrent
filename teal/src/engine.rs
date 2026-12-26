@@ -2,8 +2,9 @@
 //! commands and reads a snapshot of the torrents.
 
 use crate::{
+    geo::{Details, Geo, GeoState},
     safety::{self, Review},
-    settings::{self, Settings},
+    settings::{self, Settings, Sharing},
     storage::{Layout, Layouts, SafeStorageFactory},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -14,11 +15,11 @@ use librqbit::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    net::Ipv6Addr,
+    net::{Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -47,7 +48,12 @@ pub enum Command {
     Add(Box<NewTorrent>),
     Pause(String),
     Resume(String),
-    Remove { id: String, delete_files: bool },
+    Remove {
+        id: String,
+        delete_files: bool,
+    },
+    /// Lists the peers of one torrent in the snapshot, or of none.
+    Watch(Option<String>),
     Apply(Settings),
     Stop,
 }
@@ -87,6 +93,8 @@ pub struct Torrent {
     pub up: u64,
     pub uploaded: u64,
     pub peers: usize,
+    /// How many of the peers have the whole torrent.
+    pub seeders: usize,
     pub private: bool,
     pub folder: PathBuf,
     pub files: Arc<Vec<FileRow>>,
@@ -117,6 +125,22 @@ impl Torrent {
     }
 }
 
+/// Someone this PC is connected to for a torrent.
+#[derive(Clone, Debug)]
+pub struct Peer {
+    pub address: SocketAddr,
+    /// Has the whole torrent. Others are still downloading it.
+    pub seeding: bool,
+    pub progress: f32,
+    pub client: String,
+    pub down: u64,
+    pub up: u64,
+    pub received: u64,
+    pub sent: u64,
+    /// `None` while there is no IP data.
+    pub details: Option<Details>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Health {
     #[default]
@@ -129,6 +153,10 @@ pub enum Health {
 pub struct Snapshot {
     pub health: Health,
     pub torrents: Vec<Torrent>,
+    /// The torrent that `peers` belongs to.
+    pub watched: Option<String>,
+    pub peers: Vec<Peer>,
+    pub geo: GeoState,
 }
 
 pub struct Engine {
@@ -275,6 +303,7 @@ async fn open_session(
             peer_id: Some(librqbit::generate_azereus_style(*b"rQ", (0, 0, 0, 0))),
             ratelimits: limits(s),
             blocklist_url,
+            disable_upload: s.sharing == Sharing::Never,
             default_storage_factory: Some(SafeStorageFactory(layouts).boxed()),
             ..Default::default()
         },
@@ -323,6 +352,10 @@ async fn run(
         }
     };
 
+    let mut geo = Geo::new(data_dir.join("ip-details"));
+    geo.turn(settings.ip_details);
+    let mut watched = None;
+
     loop {
         out.health(Health::Starting);
         totals.last.clear();
@@ -334,11 +367,13 @@ async fn run(
                 loop {
                     match commands.recv().await {
                         Some(Command::Apply(new)) => {
+                            geo.turn(new.ip_details);
                             settings = new;
                             break;
                         }
                         None | Some(Command::Stop) => return,
                         Some(Command::CancelReview) => {}
+                        Some(Command::Watch(id)) => watched = id,
                         Some(Command::ReviewFile(_) | Command::ReviewMagnet(_)) => {
                             out.event(Event::Reviewed(Err(
                                 "Teal is offline. Check the settings first.".into(),
@@ -360,14 +395,17 @@ async fn run(
             review: None,
             files: HashMap::new(),
             history: HashMap::new(),
+            watched: watched.clone(),
+            traffic: HashMap::new(),
         };
+        out.snapshot.lock().unwrap().geo = geo.state();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ticks = 0u32;
         let restart = loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    worker.refresh(&mut totals, true).await;
+                    worker.refresh(&mut totals, &geo, true).await;
                     ticks += 1;
                     if ticks % 30 == 0 {
                         let _ = settings::save(&totals_file, &totals.total);
@@ -379,10 +417,20 @@ async fn run(
                         let only_live = Settings {
                             down_limit: new.down_limit,
                             up_limit: new.up_limit,
-                            seed_when_done: new.seed_when_done,
+                            // Turning all uploads on or off needs a new session.
+                            sharing: if settings.sharing == Sharing::Never
+                                || new.sharing == Sharing::Never
+                            {
+                                settings.sharing
+                            } else {
+                                new.sharing
+                            },
+                            ip_details: new.ip_details,
+                            close_to_tray: new.close_to_tray,
                             ..settings.clone()
                         } == new;
                         settings = new.clone();
+                        geo.turn(new.ip_details);
                         if !only_live {
                             break true;
                         }
@@ -391,15 +439,23 @@ async fn run(
                         worker.session.ratelimits.set_upload_bps(l.upload_bps);
                         worker.settings = new;
                     }
+                    Some(Command::Watch(id)) => {
+                        if watched != id {
+                            watched = id;
+                            worker.watched = watched.clone();
+                            worker.traffic.clear();
+                            worker.refresh(&mut totals, &geo, false).await;
+                        }
+                    }
                     Some(command) => {
                         worker.handle(command, &mut totals).await;
-                        worker.refresh(&mut totals, false).await;
+                        worker.refresh(&mut totals, &geo, false).await;
                     }
                 }
             }
         };
         worker.cancel_review();
-        worker.refresh(&mut totals, false).await;
+        worker.refresh(&mut totals, &geo, false).await;
         let _ = settings::save(&totals_file, &totals.total);
         worker.session.stop().await;
         if !restart {
@@ -416,6 +472,36 @@ struct Worker {
     review: Option<JoinHandle<()>>,
     files: HashMap<String, Arc<Vec<FileRow>>>,
     history: HashMap<String, VecDeque<u64>>,
+    watched: Option<String>,
+    /// Bytes received and sent per peer at the last tick, and the speeds since the one before.
+    traffic: HashMap<SocketAddr, Traffic>,
+}
+
+#[derive(Clone, Copy)]
+struct Traffic {
+    at: Instant,
+    received: u64,
+    sent: u64,
+    down: u64,
+    up: u64,
+}
+
+impl Traffic {
+    fn next(self, now: Instant, received: u64, sent: u64) -> Self {
+        let seconds = now.duration_since(self.at).as_secs_f64();
+        let rate = |new: u64, old: u64| (new.saturating_sub(old) as f64 / seconds) as u64;
+        if seconds < 0.5 {
+            return self;
+        }
+        // Averaged with the last value, because blocks arrive in bursts.
+        Self {
+            at: now,
+            received,
+            sent,
+            down: (self.down + rate(received, self.received)) / 2,
+            up: (self.up + rate(sent, self.sent)) / 2,
+        }
+    }
 }
 
 impl Worker {
@@ -466,7 +552,7 @@ impl Worker {
                 Err(e) => Err(e),
             },
             Command::Remove { id, delete_files } => self.remove(&id, delete_files, totals).await,
-            Command::Apply(_) | Command::Stop => Ok(()),
+            Command::Apply(_) | Command::Watch(_) | Command::Stop => Ok(()),
         };
         if let Err(e) = result {
             self.out.event(Event::Problem(explain(e)));
@@ -588,8 +674,9 @@ impl Worker {
         result
     }
 
-    async fn refresh(&mut self, totals: &mut Totals, record: bool) {
+    async fn refresh(&mut self, totals: &mut Totals, geo: &Geo, record: bool) {
         let mut rows = Vec::new();
+        let mut peers_now = Vec::new();
         for t in self.torrents() {
             let id = t.info_hash().as_string();
             let stats = t.stats();
@@ -601,7 +688,7 @@ impl Worker {
                 TorrentStatsState::Paused => Status::Paused,
                 TorrentStatsState::Error => Status::Error,
             };
-            if status == Status::Seeding && !self.settings.seed_when_done {
+            if status == Status::Seeding && self.settings.sharing != Sharing::Always {
                 match self.session.pause(&t).await {
                     Ok(()) => status = Status::Finished,
                     Err(e) => self.out.event(Event::Problem(explain(e))),
@@ -614,6 +701,9 @@ impl Worker {
                     totals.total.get(&id).copied().unwrap_or(0)
                 }
             };
+            if self.watched.as_ref() == Some(&id) {
+                peers_now = self.peers(&t, geo);
+            }
             let layout = self.layouts.get(&id);
             let files = match self.files.get(&id) {
                 Some(files) => files.clone(),
@@ -623,11 +713,12 @@ impl Worker {
                     files
                 }
             };
-            let (down, up, peers) = stats.live.as_ref().map_or((0, 0, 0), |l| {
+            let (down, up, peers, seeders) = stats.live.as_ref().map_or((0, 0, 0, 0), |l| {
                 (
                     l.download_speed.as_bytes(),
                     l.upload_speed.as_bytes(),
                     l.snapshot.peer_stats.live as usize,
+                    l.snapshot.peer_stats.live_seeders as usize,
                 )
             });
             let history = self.history.entry(id.clone()).or_default();
@@ -654,6 +745,7 @@ impl Worker {
                     up,
                     uploaded,
                     peers,
+                    seeders,
                     private: t.with_metadata(|m| m.info.info().private).unwrap_or(false),
                     folder: t.output_folder().to_owned(),
                     files,
@@ -663,8 +755,61 @@ impl Worker {
             ));
         }
         rows.sort_by_key(|(order, _)| std::cmp::Reverse(*order));
-        self.out.snapshot.lock().unwrap().torrents = rows.into_iter().map(|(_, t)| t).collect();
+        let mut s = self.out.snapshot.lock().unwrap();
+        s.torrents = rows.into_iter().map(|(_, t)| t).collect();
+        s.peers = peers_now;
+        s.watched = self.watched.clone();
+        s.geo = geo.state();
+        drop(s);
         (self.out.wake)();
+    }
+
+    fn peers(&mut self, t: &ManagedTorrent, geo: &Geo) -> Vec<Peer> {
+        let Some(live) = t.live() else {
+            self.traffic.clear();
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let pieces = t
+            .with_metadata(|m| m.lengths().total_pieces())
+            .unwrap_or(0)
+            .max(1);
+        let before = std::mem::take(&mut self.traffic);
+        live.per_peer_stats_snapshot(Default::default())
+            .peers
+            .into_iter()
+            .filter_map(|(address, p)| {
+                let address: SocketAddr = address.parse().ok()?;
+                let (received, sent) = (p.counters.fetched_bytes, p.counters.uploaded_bytes);
+                let traffic = match before.get(&address) {
+                    Some(old) => old.next(now, received, sent),
+                    None => Traffic {
+                        at: now,
+                        received,
+                        sent,
+                        down: 0,
+                        up: 0,
+                    },
+                };
+                self.traffic.insert(address, traffic);
+                let address = SocketAddr::new(address.ip().to_canonical(), address.port());
+                Some(Peer {
+                    address,
+                    seeding: p.seeder,
+                    progress: (p.pieces as f32 / pieces as f32).min(1.0),
+                    // Other people choose this text, so it is cleaned and kept short.
+                    client: safety::clean(&p.client_name.unwrap_or_default())
+                        .chars()
+                        .take(60)
+                        .collect(),
+                    down: traffic.down,
+                    up: traffic.up,
+                    received,
+                    sent,
+                    details: geo.look_up(address.ip()),
+                })
+            })
+            .collect()
     }
 }
 

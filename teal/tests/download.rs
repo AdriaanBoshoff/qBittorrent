@@ -12,7 +12,7 @@ use std::{
 use teal::{
     engine::{Command, Engine, Event, Health, NewTorrent, Status, Torrent},
     safety::Review,
-    settings::Settings,
+    settings::{Settings, Sharing},
 };
 
 const PATIENCE: Duration = Duration::from_secs(40);
@@ -270,7 +270,7 @@ fn removing_keeps_files_that_do_not_belong_to_the_torrent() {
     let settings = Settings {
         download_dir: downloads.clone(),
         discovery: false,
-        seed_when_done: false,
+        sharing: Sharing::UntilDone,
         first_peers: vec![seeder.address],
         ..Default::default()
     };
@@ -327,4 +327,121 @@ fn a_missing_blocklist_keeps_the_client_offline() {
         (engine.snapshot().health == Health::Running).then_some(())
     });
     engine.stop();
+}
+
+/// Starts a client that only knows the address of Teal, and returns how much it got.
+fn leech(folder: &Path, torrent: &[u8], teal: SocketAddr, time: Duration) -> u64 {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let session = Session::new_with_opts(
+            folder.to_owned(),
+            SessionOptions {
+                dht: None,
+                disable_local_service_discovery: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let t = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent.to_vec()),
+                Some(AddTorrentOptions {
+                    initial_peers: Some(vec![teal]),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+        let start = Instant::now();
+        while start.elapsed() < time && t.stats().progress_bytes == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let got = t.stats().progress_bytes;
+        session.stop().await;
+        got
+    })
+}
+
+/// Downloads slowly while a second client asks Teal for parts of the same torrent.
+fn shares_while_downloading(sharing: Sharing) -> (u64, u64) {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("Pack");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("a.bin"), content(6, 12_000_000)).unwrap();
+    let seeder = seed(&source);
+    let port = std::net::TcpListener::bind("[::]:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port();
+    let settings = Settings {
+        download_dir: temp.path().join("Downloads"),
+        discovery: false,
+        down_limit: 700,
+        port,
+        sharing,
+        first_peers: vec![seeder.address],
+        ..Default::default()
+    };
+    let mut engine = start(&temp.path().join("data"), settings.clone());
+    let file = temp.path().join("pack.torrent");
+    std::fs::write(&file, &seeder.torrent).unwrap();
+    engine.send(Command::ReviewFile(file));
+    let review = reviewed(&engine).unwrap();
+    let id = review.info_hash.clone();
+    engine.send(Command::Add(Box::new(NewTorrent {
+        download_dir: settings.download_dir,
+        folder: review.folder.clone(),
+        paths: review.files.iter().map(|f| f.path.clone()).collect(),
+        wanted: vec![0],
+        reuse_files: false,
+        review,
+    })));
+    added(&engine).unwrap();
+    engine.send(Command::Watch(Some(id.clone())));
+    let peer = wait("some data and a speed for the peer", || {
+        let s = engine.snapshot();
+        if s.watched.as_ref() != Some(&id) {
+            return None;
+        }
+        s.peers
+            .into_iter()
+            .find(|p| p.down > 0 && s.torrents[0].have > 2_000_000)
+    });
+    assert_eq!(peer.address, seeder.address);
+    assert!(peer.seeding && peer.progress == 1.0 && peer.received > 0);
+    assert_eq!(engine.snapshot().torrents[0].seeders, 1);
+
+    let got = leech(
+        &temp.path().join("other"),
+        &seeder.torrent,
+        (Ipv4Addr::LOCALHOST, port).into(),
+        Duration::from_secs(5),
+    );
+    let t = engine.snapshot().torrents.remove(0);
+    assert_eq!(
+        t.status,
+        Status::Downloading,
+        "it finished too early to tell"
+    );
+    // Nothing is listed when no torrent is watched.
+    engine.send(Command::Watch(None));
+    wait("the list to empty", || {
+        engine.snapshot().peers.is_empty().then_some(())
+    });
+    engine.stop();
+    (got, t.uploaded)
+}
+
+#[test]
+fn never_sharing_uploads_nothing_while_downloading() {
+    assert_eq!(shares_while_downloading(Sharing::Never), (0, 0));
+}
+
+#[test]
+fn sharing_uploads_while_downloading() {
+    let (got, _) = shares_while_downloading(Sharing::Always);
+    assert!(got > 0);
 }

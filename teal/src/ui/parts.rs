@@ -2,8 +2,8 @@
 
 use super::theme::*;
 use eframe::egui::{
-    Align, Button, Checkbox, Color32, CornerRadius, Label, Layout, Margin, Rect, Response,
-    RichText, Role, Sense, Stroke, TextEdit, Ui, UiBuilder, WidgetInfo, vec2,
+    Align, Button, Checkbox, Color32, CornerRadius, Label, Layout, Margin, RadioButton, Rect,
+    Response, RichText, Role, Sense, Stroke, TextEdit, Ui, UiBuilder, WidgetInfo, vec2,
 };
 
 pub fn size(bytes: u64) -> String {
@@ -108,6 +108,19 @@ pub fn checkbox(ui: &mut Ui, on: &mut bool, some: bool, text: &str) -> Response 
             v.corner_radius = CornerRadius::same(5);
         }
         ui.add(Checkbox::new(on, RichText::new(text).color(TEXT)).indeterminate(some))
+    })
+    .inner
+}
+
+pub fn radio(ui: &mut Ui, on: bool, text: &str) -> Response {
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        for v in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+            v.bg_fill = GROUND;
+            v.bg_stroke = Stroke::new(1.0, if on { TEAL } else { OUTLINE });
+            v.fg_stroke = Stroke::new(2.0, TEAL);
+        }
+        ui.add(RadioButton::new(on, RichText::new(text).color(TEXT)))
     })
     .inner
 }

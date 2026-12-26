@@ -4,11 +4,12 @@
 use eframe::egui::{self, ViewportCommand};
 use std::{path::PathBuf, sync::Arc};
 use teal::{
-    engine::{FileRow, Health, Snapshot, Status, Torrent},
+    engine::{FileRow, Health, Peer, Snapshot, Status, Torrent},
+    geo::{Details, GeoState, Network},
     safety::{Review, ReviewFile, risk},
     settings::Settings,
     ui::{
-        App, Dialog,
+        App, Dialog, Tab,
         add::{AddDialog, Draft},
         theme,
     },
@@ -54,6 +55,7 @@ fn torrent(
         up: (up * 1e6) as u64,
         uploaded: (size as f64 * ratio) as u64,
         peers: 48,
+        seeders: 31,
         private: false,
         folder: PathBuf::from("C:\\Users\\me\\Downloads\\Torrents"),
         file_have: files.iter().map(|f| (f.len as f64 * have) as u64).collect(),
@@ -62,10 +64,84 @@ fn torrent(
     }
 }
 
+/// The addresses come from ranges that are reserved for examples.
+fn peers() -> Vec<Peer> {
+    [
+        (
+            "203.0.113.24",
+            1.0,
+            "qBittorrent 5.1.2",
+            6.2,
+            "Netherlands",
+            "KPN B.V.",
+            None,
+        ),
+        (
+            "198.51.100.7",
+            1.0,
+            "Transmission 4.0.6",
+            4.9,
+            "Germany",
+            "Hetzner Online GmbH",
+            Some(Network::Datacenter),
+        ),
+        (
+            "192.0.2.81",
+            0.43,
+            "qBittorrent 5.0.4",
+            0.0,
+            "Sweden",
+            "Example Privacy VPN AB",
+            Some(Network::Vpn),
+        ),
+        (
+            "2001:db8:4f1:22::9",
+            0.91,
+            "Deluge 2.1.1",
+            1.3,
+            "South Africa",
+            "Afrihost (Pty) Ltd",
+            None,
+        ),
+        (
+            "203.0.113.180",
+            1.0,
+            "libtorrent 2.0.11",
+            3.1,
+            "United States of America",
+            "Comcast Cable Communications",
+            None,
+        ),
+        ("192.168.1.14", 0.12, "", 0.0, "", "", Some(Network::Local)),
+    ]
+    .into_iter()
+    .map(
+        |(ip, progress, client, down, country, provider, network)| Peer {
+            address: (ip.parse::<std::net::IpAddr>().unwrap(), 51413).into(),
+            seeding: progress == 1.0,
+            progress,
+            client: client.into(),
+            down: (down * 1e6) as u64,
+            up: if progress == 1.0 { 0 } else { 240_000 },
+            received: 52_000_000,
+            sent: 1_200_000,
+            details: Some(Details {
+                country: country.into(),
+                provider: provider.into(),
+                network,
+            }),
+        },
+    )
+    .collect()
+}
+
 fn sample() -> Snapshot {
     use Status::*;
     Snapshot {
         health: Health::Running,
+        geo: GeoState::Ready,
+        watched: Some("ubuntu-26.04-desktop-amd64.iso".into()),
+        peers: peers(),
         torrents: vec![
             torrent(
                 "ubuntu-26.04-desktop-amd64.iso",
@@ -154,8 +230,18 @@ struct Preview {
     frame: u32,
 }
 
-const SCENES: [&str; 8] = [
-    "main", "files", "add", "choose", "rename", "settings", "remove", "empty",
+const SCENES: [&str; 11] = [
+    "main",
+    "files",
+    "peers",
+    "peers_no_details",
+    "settings_end",
+    "add",
+    "choose",
+    "rename",
+    "settings",
+    "remove",
+    "empty",
 ];
 
 impl Preview {
@@ -163,7 +249,11 @@ impl Preview {
         let app = &mut self.app;
         app.snapshot = sample();
         app.selected = Some(app.snapshot.torrents[0].id.clone());
-        app.show_files = SCENES[self.scene] == "files";
+        app.tab = match SCENES[self.scene] {
+            "files" => Tab::Files,
+            s if s.starts_with("peers") => Tab::Peers,
+            _ => Tab::Overview,
+        };
         app.dialog = None;
         match SCENES[self.scene] {
             "add" => app.dialog = Some(Dialog::Add(AddDialog::ask())),
@@ -173,7 +263,11 @@ impl Preview {
                 d.start_rename(0);
                 app.dialog = Some(Dialog::Add(AddDialog::Choose(Box::new(d))));
             }
-            "settings" => app.open_settings(),
+            "peers_no_details" => {
+                app.snapshot.geo = GeoState::Off;
+                app.snapshot.peers.iter_mut().for_each(|p| p.details = None);
+            }
+            "settings" | "settings_end" => app.open_settings(),
             "remove" => {
                 let t = &app.snapshot.torrents[0];
                 app.dialog = Some(Dialog::Remove {
@@ -189,6 +283,21 @@ impl Preview {
 }
 
 impl eframe::App for Preview {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        if SCENES.get(self.scene) == Some(&"settings_end") && self.frame > 2 {
+            input
+                .events
+                .push(egui::Event::PointerMoved(egui::pos2(640.0, 400.0)));
+            input.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Wheel,
+                delta: egui::vec2(0.0, -200.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Default::default(),
+            });
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if self.frame == 0 {
             self.set_scene();

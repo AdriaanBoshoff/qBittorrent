@@ -5,6 +5,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Sharing {
+    /// Share while downloading and afterwards.
+    #[default]
+    Always,
+    /// Share only while downloading.
+    UntilDone,
+    /// Never send any part of a torrent to anyone.
+    Never,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -19,7 +30,11 @@ pub struct Settings {
     /// Zero picks a new port at each start.
     pub port: u16,
     pub blocklist: Option<PathBuf>,
-    pub seed_when_done: bool,
+    pub sharing: Sharing,
+    /// Shows the country, provider and network type of peers.
+    pub ip_details: bool,
+    /// Closing the window keeps Teal running in the tray.
+    pub close_to_tray: bool,
     /// Peers to try first. Only used by tests.
     #[serde(skip)]
     pub first_peers: Vec<SocketAddr>,
@@ -38,7 +53,9 @@ impl Default for Settings {
             open_port: false,
             port: 0,
             blocklist: None,
-            seed_when_done: true,
+            sharing: Sharing::Always,
+            ip_details: false,
+            close_to_tray: true,
             first_peers: Vec::new(),
         }
     }
@@ -68,6 +85,16 @@ pub fn load<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
     }
 }
 
+/// Loads the settings, including those saved by the first version.
+pub fn load_settings(path: &Path) -> Result<Settings> {
+    let mut settings: Settings = load(path)?;
+    let raw: serde_json::Value = load(path)?;
+    if raw.get("sharing").is_none() && raw["seed_when_done"] == false {
+        settings.sharing = Sharing::UntilDone;
+    }
+    Ok(settings)
+}
+
 /// Writes to a temporary file first, so a crash can't leave half a file.
 pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let temp = path.with_extension("tmp");
@@ -76,9 +103,33 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         .with_context(|| format!("Could not save {}", path.display()))
 }
 
+const REQUEST: &str = "open.json";
+
+/// Asks the running copy of Teal to show its window and open `what`, which may be empty.
+pub fn send_request(data_dir: &Path, what: &str) -> Result<()> {
+    save(&data_dir.join(REQUEST), &what)
+}
+
+pub fn take_request(settings_file: &Path) -> Option<String> {
+    let file = settings_file.with_file_name(REQUEST);
+    let bytes = std::fs::read(&file).ok()?;
+    std::fs::remove_file(&file).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passes_a_request_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        assert_eq!(take_request(&settings), None);
+        send_request(dir.path(), "magnet:?x").unwrap();
+        assert_eq!(take_request(&settings).as_deref(), Some("magnet:?x"));
+        assert_eq!(take_request(&settings), None);
+    }
 
     #[test]
     fn saves_and_loads() {
@@ -92,6 +143,9 @@ mod tests {
         };
         save(&path, &changed).unwrap();
         assert_eq!(load::<Settings>(&path).unwrap(), changed);
+        std::fs::write(&path, r#"{"seed_when_done":false,"port":7}"#).unwrap();
+        let old = load_settings(&path).unwrap();
+        assert_eq!((old.sharing, old.port), (Sharing::UntilDone, 7));
         std::fs::write(&path, "{ broken").unwrap();
         assert!(load::<Settings>(&path).is_err());
     }

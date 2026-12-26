@@ -1,22 +1,26 @@
 //! The window. It only draws; downloading happens in the engine.
 
 pub mod add;
+pub mod icon;
 pub mod parts;
+pub mod peers;
 pub mod theme;
+pub mod tray;
 
 use crate::{
     engine::{Command, Engine, Event, HISTORY, Health, Snapshot, Status, Torrent},
-    settings::{self, Settings},
+    settings::{self, Settings, Sharing},
 };
 use add::{Action, AddDialog, Draft};
 use eframe::egui::{
     self, Align, Align2, CentralPanel, Color32, Context, DragValue, FontId, Frame, Id, Key, Label,
     Layout, Margin, Modal, Panel, Rect, RichText, Role, ScrollArea, Sense, Shape, Stroke, Ui,
-    WidgetInfo, pos2, vec2,
+    ViewportCommand, WidgetInfo, pos2, vec2,
 };
 use parts::*;
 use std::path::{Path, PathBuf};
 use theme::*;
+use tray::{Tray, TrayAction};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
@@ -45,6 +49,13 @@ impl Filter {
             Filter::Finished => t.status == Status::Finished,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tab {
+    Overview,
+    Files,
+    Peers,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -89,11 +100,17 @@ pub struct App {
     search: String,
     sort: Option<(Column, bool)>,
     pub selected: Option<String>,
-    pub show_files: bool,
+    pub tab: Tab,
+    peer_sort: Option<(peers::Column, bool)>,
+    /// The torrent whose peers the engine was asked to list.
+    watching: Option<String>,
     pub dialog: Option<Dialog>,
     /// Kept while a torrent is being added, to return to it if that fails.
     adding: Option<Box<Draft>>,
     notice: Option<String>,
+    pub tray: Option<Tray>,
+    hidden: bool,
+    quitting: bool,
 }
 
 impl App {
@@ -107,10 +124,15 @@ impl App {
             search: String::new(),
             sort: None,
             selected: None,
-            show_files: false,
+            tab: Tab::Overview,
+            peer_sort: None,
+            watching: None,
             dialog: None,
             adding: None,
             notice: None,
+            tray: None,
+            hidden: false,
+            quitting: false,
         }
     }
 
@@ -186,6 +208,63 @@ impl App {
                 },
                 Event::Problem(e) => self.notice = Some(e),
             }
+        }
+    }
+
+    fn show_window(&mut self, ctx: &Context) {
+        self.hidden = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    /// Closing, the tray icon, and requests from a second start of Teal.
+    fn window_events(&mut self, ctx: &Context) {
+        let actions: Vec<_> = self
+            .tray
+            .iter()
+            .flat_map(|t| t.actions.try_iter())
+            .collect();
+        for action in actions {
+            match action {
+                TrayAction::Open => self.show_window(ctx),
+                TrayAction::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+        if let Some(what) = settings::take_request(&self.settings_file) {
+            self.show_window(ctx);
+            if !what.is_empty() && self.dialog.is_none() {
+                self.open(&what);
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.quitting
+            && self.settings.close_to_tray
+            && self.tray.is_some()
+        {
+            self.hidden = true;
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+        if let Some(tray) = &mut self.tray {
+            let sum = |f: fn(&Torrent) -> u64| speed(self.snapshot.torrents.iter().map(f).sum());
+            let text = [("down", sum(|t| t.down)), ("up", sum(|t| t.up))]
+                .into_iter()
+                .filter(|(_, s)| !s.is_empty())
+                .fold("Teal".to_owned(), |all, (name, s)| {
+                    format!("{all}\n{s} {name}")
+                });
+            tray.set_text(text);
+        }
+        let watch = (self.tab == Tab::Peers && !self.hidden)
+            .then(|| self.selected.clone())
+            .flatten();
+        if watch != self.watching {
+            self.watching = watch.clone();
+            self.send(Command::Watch(watch));
         }
     }
 
@@ -319,6 +398,11 @@ impl App {
                 } else {
                     "Router port not opened"
                 },
+                match s.sharing {
+                    Sharing::Always => "Sharing on",
+                    Sharing::UntilDone => "Sharing stops when done",
+                    Sharing::Never => "Sharing off",
+                },
                 if s.discovery {
                     "Public peer search on"
                 } else {
@@ -364,53 +448,7 @@ impl App {
 
     fn table(&mut self, ui: &mut Ui) {
         let list = self.visible();
-        let widths = |rect: Rect| {
-            let (mut x, total) = (rect.left() + 12.0, rect.width() - 12.0);
-            COLUMNS.map(|(_, _, share)| {
-                let cell = Rect::from_min_max(
-                    pos2(x, rect.top()),
-                    pos2(x + total * share - 12.0, rect.bottom()),
-                );
-                x += total * share;
-                cell
-            })
-        };
-
-        let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-        for ((column, name, _), rect) in COLUMNS.into_iter().zip(widths(header)) {
-            let response = ui.interact(rect, Id::unique(("sort", name)), Sense::click());
-            response
-                .widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Sort by {name}")));
-            let sorted = self.sort.filter(|(c, _)| *c == column).map(|(_, d)| d);
-            let color = if sorted.is_some() || response.hovered() {
-                TEXT
-            } else {
-                TEXT_DIM
-            };
-            let text = ui.painter().text(
-                rect.left_center(),
-                Align2::LEFT_CENTER,
-                name,
-                FontId::proportional(13.0),
-                color,
-            );
-            if let Some(descending) = sorted {
-                let (c, y) = (
-                    text.right_center() + vec2(10.0, 0.0),
-                    if descending { 2.0 } else { -2.0 },
-                );
-                let points = vec![c + vec2(-4.0, -y), c + vec2(0.0, y), c + vec2(4.0, -y)];
-                ui.painter()
-                    .add(Shape::line(points, Stroke::new(1.5, color)));
-            }
-            if response.clicked() {
-                self.sort = match sorted {
-                    None => Some((column, false)),
-                    Some(false) => Some((column, true)),
-                    Some(true) => None,
-                };
-            }
-        }
+        header(ui, "sort", &COLUMNS, &mut self.sort, 36.0);
 
         if list.is_empty() {
             return self.empty(ui);
@@ -444,7 +482,7 @@ impl App {
                             Stroke::new(1.0, RAISED),
                         );
                     }
-                    self.row(ui, t, widths(rect));
+                    self.row(ui, t, &widths(rect, &COLUMNS));
                     if response.clicked() || response.secondary_clicked() {
                         self.selected = Some(t.id.clone());
                     }
@@ -472,7 +510,7 @@ impl App {
             });
     }
 
-    fn row(&self, ui: &mut Ui, t: &Torrent, cells: [Rect; 6]) {
+    fn row(&self, ui: &mut Ui, t: &Torrent, cells: &[Rect]) {
         let text = |s: String| RichText::new(s).color(TEXT);
         cell(ui, cells[0], text(t.name.clone()).font(semibold(15.0)));
         cell(ui, cells[1], text(size(t.size)));
@@ -556,17 +594,20 @@ impl App {
     }
 
     fn details(&mut self, ui: &mut Ui, t: &Torrent) {
+        // Otherwise the panel shrinks to fit a short tab.
+        ui.set_min_height(ui.available_height());
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if secondary(ui, "Open folder", true).clicked() {
                     self.open_folder(&t.folder);
                 }
-                for (files, name) in [(true, "Files"), (false, "Overview")] {
-                    if ui
-                        .selectable_label(self.show_files == files, name)
-                        .clicked()
-                    {
-                        self.show_files = files;
+                for (tab, name) in [
+                    (Tab::Files, "Files"),
+                    (Tab::Peers, "Peers"),
+                    (Tab::Overview, "Overview"),
+                ] {
+                    if ui.selectable_label(self.tab == tab, name).clicked() {
+                        self.tab = tab;
                     }
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -575,8 +616,19 @@ impl App {
             });
         });
         ui.add_space(4.0);
-        if self.show_files {
-            return files(ui, t);
+        match self.tab {
+            Tab::Files => return files(ui, t),
+            Tab::Peers => {
+                if peers::show(ui, t, &self.snapshot, &mut self.peer_sort) {
+                    self.settings.ip_details = true;
+                    if let Err(e) = settings::save(&self.settings_file, &self.settings) {
+                        self.notice = Some(format!("{e:#}"));
+                    }
+                    self.send(Command::Apply(self.settings.clone()));
+                }
+                return;
+            }
+            Tab::Overview => {}
         }
         ui.columns(2, |columns| {
             let ui = &mut columns[0];
@@ -588,10 +640,14 @@ impl App {
             } else {
                 format!("{} of {} downloaded", size(t.have), size(t.size))
             };
-            let peers = if t.peers == 1 {
-                "1 peer".into()
-            } else {
-                format!("{} peers", t.peers)
+            let peers = match t.peers {
+                0 => "nobody".into(),
+                n => format!(
+                    "{n} {}: {} seeding, {} downloading",
+                    if n == 1 { "peer" } else { "peers" },
+                    t.seeders,
+                    n.saturating_sub(t.seeders)
+                ),
             };
             for line in [
                 have,
@@ -765,7 +821,23 @@ impl App {
                     ui.end_row();
                 }
             });
-            checkbox(ui, &mut s.seed_when_done, false, "Keep sharing after a download finishes");
+
+            title(ui, "Sharing");
+            for (sharing, name) in [
+                (Sharing::Always, "Keep sharing after a download finishes"),
+                (Sharing::UntilDone, "Stop sharing when a download finishes"),
+                (Sharing::Never, "Never share"),
+            ] {
+                if radio(ui, s.sharing == sharing, name).clicked() {
+                    s.sharing = sharing;
+                }
+            }
+            if s.sharing == Sharing::Never {
+                ui.label(dim("Nothing is uploaded, even while downloading. Downloads can be slower, and private trackers may not allow it. Others can still see your IP address.").small());
+            }
+
+            title(ui, "Window");
+            checkbox(ui, &mut s.close_to_tray, false, "Keep running in the tray when I close the window");
 
             title(ui, "Privacy");
             ui.label(dim("People you share a torrent with can always see your IP address."));
@@ -780,6 +852,9 @@ impl App {
                     ui.label(dim("A new one each time"));
                 }
             });
+
+            checkbox(ui, &mut s.ip_details, false, "Show the country, provider and VPN use of peers");
+            ui.label(dim("Downloads about 11 MB from DB-IP and GitHub, and a new copy each month. Addresses are looked up on this PC and never sent anywhere.").small());
 
             title(ui, "Blocklist");
             ui.label(dim("Blocks known addresses. If the file goes missing, Teal stays offline."));
@@ -824,6 +899,63 @@ impl App {
             }
         });
         keep
+    }
+}
+
+fn widths<C>(rect: Rect, columns: &[(C, &str, f32)]) -> Vec<Rect> {
+    let (mut x, total) = (rect.left() + 12.0, rect.width() - 12.0);
+    let cut = |(_, _, share): &(C, &str, f32)| {
+        let cell = Rect::from_min_max(
+            pos2(x, rect.top()),
+            pos2(x + total * share - 12.0, rect.bottom()),
+        );
+        x += total * share;
+        cell
+    };
+    columns.iter().map(cut).collect()
+}
+
+/// Column names that sort the table when clicked.
+fn header<C: Copy + PartialEq>(
+    ui: &mut Ui,
+    id: &str,
+    columns: &[(C, &str, f32)],
+    sort: &mut Option<(C, bool)>,
+    height: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    for ((column, name, _), rect) in columns.iter().zip(widths(rect, columns)) {
+        let response = ui.interact(rect, Id::unique((id, name)), Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Sort by {name}")));
+        let sorted = sort.filter(|(c, _)| c == column).map(|(_, d)| d);
+        let color = if sorted.is_some() || response.hovered() {
+            TEXT
+        } else {
+            TEXT_DIM
+        };
+        let text = ui.painter().text(
+            rect.left_center(),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::proportional(13.0),
+            color,
+        );
+        if let Some(descending) = sorted {
+            let (c, y) = (
+                text.right_center() + vec2(10.0, 0.0),
+                if descending { 2.0 } else { -2.0 },
+            );
+            let points = vec![c + vec2(-4.0, -y), c + vec2(0.0, y), c + vec2(4.0, -y)];
+            ui.painter()
+                .add(Shape::line(points, Stroke::new(1.5, color)));
+        }
+        if response.clicked() {
+            *sort = match sorted {
+                None => Some((*column, false)),
+                Some(false) => Some((*column, true)),
+                Some(true) => None,
+            };
+        }
     }
 }
 
@@ -933,8 +1065,11 @@ fn graph(ui: &mut Ui, t: &Torrent) {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, _ctx: &Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.handle_events();
+        self.window_events(ctx);
+        // Also looks for requests while the engine is offline.
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -957,8 +1092,9 @@ impl eframe::App for App {
             .show(ui, |ui| self.sidebar(ui));
         if let Some(t) = self.selected() {
             Panel::bottom("details")
-                .exact_size(212.0)
-                .resizable(false)
+                .default_size(300.0)
+                .size_range(200.0..=520.0)
+                .resizable(true)
                 .show_separator_line(false)
                 .frame(panel(PANEL, Margin::symmetric(24, 16)))
                 .show(ui, |ui| self.details(ui, &t));
