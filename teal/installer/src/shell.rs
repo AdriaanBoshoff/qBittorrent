@@ -10,7 +10,7 @@ use windows::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
             IPersistFile,
         },
-        UI::Shell::{IShellLinkW, ShellLink},
+        UI::Shell::{IShellLinkW, SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHChangeNotify, ShellLink},
     },
     core::{HSTRING, Interface, w},
 };
@@ -37,6 +37,12 @@ pub fn shortcut(link: &Path, program: &Path) -> Result<()> {
         std::fs::create_dir_all(folder)?;
     }
     make().with_context(|| format!("Could not make the shortcut {}", link.display()))
+}
+
+/// Windows keeps showing the old icon after an update, unless it is told to look again.
+pub fn refresh_icons() {
+    // SAFETY: this event takes no pointers.
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_FLUSH, None, None) };
 }
 
 /// Removes the player's sandbox from Windows. It is made again when needed.

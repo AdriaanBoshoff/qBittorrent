@@ -5,8 +5,9 @@ use crate::{
     payload::Payload,
 };
 use eframe::egui::{
-    self, Align, CentralPanel, Color32, Context, CornerRadius, Frame, Label, Layout, Margin, Panel,
-    Pos2, Rect, RichText, Role, Sense, Shape, Stroke, Ui, ViewportCommand, WidgetInfo, pos2, vec2,
+    self, Align, CentralPanel, Color32, ColorImage, Context, CornerRadius, Frame, Label, Layout,
+    Margin, Panel, Pos2, Rect, RichText, Role, Sense, TextureHandle, TextureOptions, Ui, Vec2,
+    ViewportCommand, WidgetInfo, pos2, vec2,
 };
 use std::{
     path::{Path, PathBuf},
@@ -15,12 +16,15 @@ use std::{
     time::Duration,
 };
 use teal::ui::{
+    icon,
     parts::{checkbox, dim, field, primary, secondary, size},
     theme::*,
 };
 
 pub const SIZE: egui::Vec2 = vec2(760.0, 460.0);
 const SIDE: f32 = 240.0;
+/// In pixels. Twice its place in the window, for sharp screens.
+const DUCK: usize = 288;
 
 pub enum Task {
     /// The version and size in this installer.
@@ -55,6 +59,7 @@ pub struct Setup {
     pub running: bool,
     pub error: Option<String>,
     news: Option<mpsc::Receiver<News>>,
+    duck: Option<TextureHandle>,
 }
 
 impl Setup {
@@ -71,6 +76,7 @@ impl Setup {
             page: Page::Start,
             error: None,
             news: None,
+            duck: None,
         }
     }
 
@@ -141,8 +147,8 @@ impl Setup {
         matches!(self.task, Task::Remove { .. })
     }
 
-    /// Teal's icon, large. Its waterline is the progress bar.
-    fn side(&self, ui: &mut Ui) {
+    /// The duck from Teal's icon. The water it swims on is the progress bar.
+    fn side(&mut self, ui: &mut Ui) {
         let all = ui.max_rect();
         let done = match self.page {
             Page::Start => 1.0,
@@ -157,22 +163,19 @@ impl Setup {
             _ => done,
         };
         let gone = self.removing() && matches!(self.page, Page::Done);
-        let arrow = if gone { TRACK } else { TEAL };
-        let unit = 200.0;
-        let corner = pos2(
-            all.center().x - unit / 2.0,
-            all.center().y - unit / 2.0 - 12.0,
-        );
-        let at = |x: f32, y: f32| corner + vec2(x, y) * unit;
+        let duck = self.duck.get_or_insert_with(|| {
+            let image =
+                ColorImage::from_rgba_unmultiplied([DUCK; 2], &icon::duck_rgba(DUCK as u32));
+            ui.ctx().load_texture("duck", image, TextureOptions::LINEAR)
+        });
+        let middle = all.center() - vec2(0.0, 12.0);
+        // The picture has more room on the left than on the right.
+        let place = Rect::from_center_size(middle - vec2(10.0, 8.0), Vec2::splat(144.0));
+        let tint = Color32::WHITE.gamma_multiply(if gone { 0.3 } else { 1.0 });
+        let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         let p = ui.painter();
-        p.rect_filled(
-            Rect::from_min_max(at(0.435, 0.17), at(0.565, 0.41)),
-            0,
-            arrow,
-        );
-        let head: Vec<Pos2> = vec![at(0.27, 0.40), at(0.73, 0.40), at(0.5, 0.63)];
-        p.add(Shape::convex_polygon(head, arrow, Stroke::NONE));
-        let line = Rect::from_min_max(at(0.21, 0.72), at(0.79, 0.77));
+        p.image(duck.id(), place, whole, tint);
+        let line = Rect::from_center_size(pos2(middle.x, place.bottom() + 11.0), vec2(132.0, 10.0));
         p.rect_filled(line, CornerRadius::same(5), TRACK);
         if level > 0.0 {
             let width = (line.width() * level).max(line.height());

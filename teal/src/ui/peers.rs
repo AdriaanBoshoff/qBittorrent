@@ -5,7 +5,10 @@ use crate::{
     engine::{Peer, Snapshot, Status, Torrent},
     geo::{GeoState, Network},
 };
-use eframe::egui::{Align, Label, Layout, RichText, Role, ScrollArea, Sense, Ui, WidgetInfo, vec2};
+use eframe::egui::{
+    Align, Color32, Label, Layout, Response, RichText, Role, ScrollArea, Sense, Ui, WidgetInfo,
+    vec2,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Column {
@@ -38,11 +41,23 @@ const DETAILED: [(Column, &str, f32); 8] = [
     (Column::Up, "Up", 0.09),
 ];
 
-fn role(p: &Peer) -> String {
-    if p.seeding {
+fn role(seeding: bool, progress: f32) -> String {
+    if seeding {
         "Seeding".into()
     } else {
-        format!("Downloading, {}%", (p.progress * 100.0).floor())
+        format!("Downloading, {}%", (progress * 100.0).floor())
+    }
+}
+
+/// This PC, as the first row.
+fn own_text(t: &Torrent, column: Column) -> String {
+    match column {
+        Column::Address => "You".into(),
+        Column::Role => role(t.status == Status::Seeding, t.progress()),
+        Column::Client => "Teal".into(),
+        Column::Down => speed(t.down),
+        Column::Up => speed(t.up),
+        Column::Country | Column::Provider | Column::Network => String::new(),
     }
 }
 
@@ -59,7 +74,7 @@ fn text(p: &Peer, column: Column) -> String {
     let details = p.details.as_ref();
     match column {
         Column::Address => p.address.ip().to_string(),
-        Column::Role => role(p),
+        Column::Role => role(p.seeding, p.progress),
         Column::Country => details.map_or_else(String::new, |d| d.country.clone()),
         Column::Provider => details.map_or_else(String::new, |d| d.provider.clone()),
         Column::Network => network(p).into(),
@@ -115,6 +130,28 @@ fn hover(p: &Peer) -> String {
     lines.join("\n")
 }
 
+fn row(
+    ui: &mut Ui,
+    columns: &[(Column, &str, f32)],
+    right: f32,
+    own: bool,
+    value: impl Fn(Column) -> (String, Color32),
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    response.widget_info(|| {
+        let all: Vec<_> = columns.iter().map(|(c, ..)| value(*c).0).collect();
+        WidgetInfo::labeled(Role::Label, true, all.join(", "))
+    });
+    if own || response.hovered() {
+        ui.painter().rect_filled(rect, RADIUS, RAISED);
+    }
+    for ((column, ..), rect) in columns.iter().zip(widths(rect.with_max_x(right), columns)) {
+        let (text, color) = value(*column);
+        cell(ui, rect, RichText::new(text).color(color));
+    }
+    response
+}
+
 /// Returns true when the user asks for IP details.
 pub fn show(
     ui: &mut Ui,
@@ -168,12 +205,8 @@ pub fn show(
         });
     });
 
-    if peers.is_empty() {
-        ui.label(dim(match t.status {
-            Status::Downloading | Status::Seeding if t.peers > 0 => "Getting the list…",
-            Status::Downloading | Status::Seeding => "Nobody is connected yet.",
-            _ => "Peers are shown while the torrent is running.",
-        }));
+    if !matches!(t.status, Status::Downloading | Status::Seeding) {
+        ui.label(dim("Peers are shown while the torrent is running."));
         return wanted;
     }
 
@@ -185,29 +218,32 @@ pub fn show(
     ui.spacing_mut().item_spacing.y = 0.0;
     header(ui, "peers", columns, order, 26.0);
     let right = ui.max_rect().right();
+    let color = |column, seeding| match column {
+        Column::Role if seeding => TEAL,
+        _ => TEXT,
+    };
+    row(ui, columns, right, true, |c| {
+        (own_text(t, c), color(c, t.status == Status::Seeding))
+    })
+    .on_hover_text("This PC. Others see your IP address, and the program name rqbit.");
+    if peers.is_empty() {
+        ui.add_space(8.0);
+        ui.label(dim(if t.peers > 0 {
+            "Getting the list…"
+        } else {
+            "Nobody is connected yet."
+        }));
+        return wanted;
+    }
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show_rows(ui, 28.0, peers.len(), |ui, range| {
             for p in &peers[range] {
-                let (rect, response) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
-                response.widget_info(|| {
-                    let all: Vec<_> = columns.iter().map(|(c, ..)| text(p, *c)).collect();
-                    WidgetInfo::labeled(Role::Label, true, all.join(", "))
+                let response = row(ui, columns, right, false, |c| {
+                    let vpn = c == Column::Network && network(p) == "VPN";
+                    let color = if vpn { WARNING } else { color(c, p.seeding) };
+                    (text(p, c), color)
                 });
-                if response.hovered() {
-                    ui.painter().rect_filled(rect, RADIUS, RAISED);
-                }
-                for ((column, ..), rect) in
-                    columns.iter().zip(widths(rect.with_max_x(right), columns))
-                {
-                    let color = match column {
-                        Column::Role if p.seeding => TEAL,
-                        Column::Network if network(p) == "VPN" => WARNING,
-                        _ => TEXT,
-                    };
-                    cell(ui, rect, RichText::new(text(p, *column)).color(color));
-                }
                 response.on_hover_text(hover(p)).context_menu(|ui| {
                     if ui.button("Copy address").clicked() {
                         ui.ctx().copy_text(p.address.to_string());

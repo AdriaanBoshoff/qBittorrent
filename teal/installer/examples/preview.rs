@@ -49,6 +49,8 @@ fn set(setup: &mut Setup, name: &str) {
 impl eframe::App for Preview {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let Some(name) = PAGES.get(self.page) else {
+            // The last picture is still being written.
+            std::thread::sleep(std::time::Duration::from_secs(1));
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
             return;
         };

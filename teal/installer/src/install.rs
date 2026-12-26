@@ -269,7 +269,9 @@ pub fn install(
         version,
         desktop,
     };
-    shell::write_entry(&places.key, &entry, size)
+    shell::write_entry(&places.key, &entry, size)?;
+    shell::refresh_icons();
+    Ok(())
 }
 
 /// Removes Teal from `folder`. The program that runs this may be in there too; it goes
