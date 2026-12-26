@@ -1,0 +1,98 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub download_dir: PathBuf,
+    /// In KB/s. Zero means no limit.
+    pub down_limit: u32,
+    pub up_limit: u32,
+    /// Finds peers through the public DHT network and the local network.
+    pub discovery: bool,
+    /// Asks the router to open a port.
+    pub open_port: bool,
+    /// Zero picks a new port at each start.
+    pub port: u16,
+    pub blocklist: Option<PathBuf>,
+    pub seed_when_done: bool,
+    /// Peers to try first. Only used by tests.
+    #[serde(skip)]
+    pub first_peers: Vec<SocketAddr>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let downloads = directories::UserDirs::new()
+            .and_then(|d| d.download_dir().map(Path::to_owned))
+            .unwrap_or_else(|| PathBuf::from("."));
+        Self {
+            download_dir: downloads.join("Torrents"),
+            down_limit: 0,
+            up_limit: 0,
+            discovery: true,
+            open_port: false,
+            port: 0,
+            blocklist: None,
+            seed_when_done: true,
+            first_peers: Vec::new(),
+        }
+    }
+}
+
+/// Where settings and the torrent list are kept. TEAL_DATA_DIR overrides it.
+pub fn data_dir() -> Result<PathBuf> {
+    let dir = match std::env::var_os("TEAL_DATA_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => directories::ProjectDirs::from("", "", "Teal")
+            .context("Windows did not report a folder for app data.")?
+            .data_local_dir()
+            .to_owned(),
+    };
+    std::fs::create_dir_all(&dir).with_context(|| format!("Could not create {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// A missing file gives the defaults. A damaged one is an error, so that
+/// privacy settings are never silently reset.
+pub fn load<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("{} is damaged. Fix or delete it.", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e).with_context(|| format!("Could not read {}", path.display())),
+    }
+}
+
+/// Writes to a temporary file first, so a crash can't leave half a file.
+pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let temp = path.with_extension("tmp");
+    std::fs::write(&temp, serde_json::to_vec_pretty(value)?)
+        .and_then(|_| std::fs::rename(&temp, path))
+        .with_context(|| format!("Could not save {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_and_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert_eq!(load::<Settings>(&path).unwrap(), Settings::default());
+        let changed = Settings {
+            discovery: false,
+            up_limit: 50,
+            ..Default::default()
+        };
+        save(&path, &changed).unwrap();
+        assert_eq!(load::<Settings>(&path).unwrap(), changed);
+        std::fs::write(&path, "{ broken").unwrap();
+        assert!(load::<Settings>(&path).is_err());
+    }
+}
