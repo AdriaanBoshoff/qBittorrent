@@ -33,6 +33,10 @@ pub fn activity(t: &Torrent, search: bool) -> Activity {
             "Checking which parts of the files are already here".into(),
         ),
         Status::Paused => is("Paused", "Paused".into()),
+        Status::Queued => is(
+            "Queued",
+            "Waiting until another download is done. A high priority puts it first".into(),
+        ),
         Status::Finished => is("Finished", "Finished. Teal does not share it now.".into()),
         Status::Error => is("Error", "Stopped by an error".into()),
         Status::Downloading => downloading(t, search),
@@ -179,6 +183,7 @@ mod tests {
             later: None,
             own_folder: None,
             temp_choice: Default::default(),
+            priority: Default::default(),
             settled: false,
             moving: None,
             files: Default::default(),

@@ -25,6 +25,8 @@ pub struct Settings {
     /// In KB/s. Zero means no limit.
     pub down_limit: u32,
     pub up_limit: u32,
+    /// How many torrents download at the same time. Zero means all of them.
+    pub max_downloads: u32,
     /// Finds peers through the public DHT network and the local network.
     pub discovery: bool,
     /// Asks the router to open a port.
@@ -58,6 +60,7 @@ impl Default for Settings {
             temp_dir: None,
             down_limit: 0,
             up_limit: 0,
+            max_downloads: 5,
             discovery: true,
             open_port: false,
             port: 0,

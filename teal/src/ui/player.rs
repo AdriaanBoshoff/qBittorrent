@@ -845,6 +845,7 @@ mod tests {
             path: (*path).into(),
             len: *len,
             wanted: *wanted,
+            priority: Default::default(),
             padding: false,
         };
         Torrent {
@@ -864,6 +865,7 @@ mod tests {
             later: None,
             own_folder: None,
             temp_choice: Default::default(),
+            priority: Default::default(),
             settled: false,
             moving: None,
             files: std::sync::Arc::new(files.iter().map(row).collect()),

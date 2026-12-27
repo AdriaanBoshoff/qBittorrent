@@ -10,6 +10,7 @@ Changes made for Teal:
   Windows can start it while Teal shares it.
 * `FilesystemStorageFactory::root` overrides the folder of a torrent, and
   `ManagedTorrent::reopen_files` opens the files of a paused torrent again, for moving them.
+* `ManagedTorrent::set_file_ranks`: files with a lower rank are downloaded first.
 * `SessionOptions::blocked` decides about each address, also while a magnet link is looked up,
   and `ManagedTorrent::disconnect_blocked` closes connections that are open already.
 * `src/session.rs`, `src/torrent_state/mod.rs`: a torrent keeps a list with the state of its

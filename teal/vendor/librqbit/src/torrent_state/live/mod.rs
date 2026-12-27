@@ -136,6 +136,21 @@ pub(crate) struct TorrentStateLocked {
     unflushed_bitv_bytes: u64,
 }
 
+/// The order to download files in.
+fn sorted_files(shared: &ManagedTorrentShared, metadata: &TorrentMetadata) -> FilePriorities {
+    let ranks = shared.file_ranks.read();
+    let mut files = (0..metadata.file_infos.len()).collect::<Vec<usize>>();
+    // sort by filename, cause many torrents have random sort order.
+    files.sort_unstable_by_key(|id| {
+        let name = metadata
+            .file_infos
+            .get(*id)
+            .map(|fi| fi.relative_filename.as_path());
+        (ranks.get(*id).copied().unwrap_or(0), name)
+    });
+    files
+}
+
 impl TorrentStateLocked {
     pub(crate) fn get_chunks(&self) -> crate::Result<&ChunkTracker> {
         self.pieces
@@ -243,19 +258,7 @@ impl TorrentStateLive {
         let have_bytes = paused.chunk_tracker.get_hns().have_bytes;
         let lengths = *paused.chunk_tracker.get_lengths();
 
-        // TODO: make it configurable
-        let file_priorities = {
-            let mut pri = (0..paused.metadata.file_infos.len()).collect::<Vec<usize>>();
-            // sort by filename, cause many torrents have random sort order.
-            pri.sort_unstable_by_key(|id| {
-                paused
-                    .metadata
-                    .file_infos
-                    .get(*id)
-                    .map(|fi| fi.relative_filename.as_path())
-            });
-            pri
-        };
+        let file_priorities = sorted_files(&paused.shared, &paused.metadata);
 
         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
 
@@ -898,6 +901,12 @@ impl TorrentStateLive {
             }
         }
         Ok(())
+    }
+
+    /// Teal: see `ManagedTorrent::set_file_ranks`.
+    pub(crate) fn sort_files(&self) {
+        let sorted = sorted_files(&self.shared, &self.metadata);
+        self.lock_write("sort_files").file_priorities = sorted;
     }
 
     /// Teal: closes connections to addresses that were blocked after they opened.

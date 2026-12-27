@@ -22,7 +22,7 @@ use crate::{
     history::{POINTS, Period},
     safety,
     settings::{Settings, Sharing, save, take_quit, take_request},
-    storage::{Ratio, Temp},
+    storage::{Priority, Ratio, Temp},
 };
 use add::{Action, AddDialog, Draft};
 use blocked::BanDialog;
@@ -62,7 +62,10 @@ impl Filter {
     fn matches(self, t: &Torrent) -> bool {
         match self {
             Filter::All => true,
-            Filter::Downloading => matches!(t.status, Status::Downloading | Status::Checking),
+            Filter::Downloading => matches!(
+                t.status,
+                Status::Downloading | Status::Checking | Status::Queued
+            ),
             Filter::Seeding => t.status == Status::Seeding,
             Filter::Paused => matches!(t.status, Status::Paused | Status::Error),
             Filter::Finished => t.status == Status::Finished,
@@ -656,6 +659,14 @@ impl App {
                             self.open_folder(&t.folder);
                             ui.close();
                         }
+                        ui.menu_button("Priority", |ui| {
+                            for (p, name) in Priority::ALL {
+                                if radio(ui, t.priority == p, name).clicked() {
+                                    self.send(Command::SetPriority(t.id.clone(), p));
+                                    ui.close();
+                                }
+                            }
+                        });
                         ui.menu_button("Sharing limit", |ui| self.ratio_menu(ui, t));
                         ui.add_enabled_ui(!t.settled, |ui| {
                             ui.menu_button("Temporary folder", |ui| self.temp_menu(ui, t));
@@ -693,7 +704,7 @@ impl App {
         cell(ui, cells[0], text(t.name.clone()).font(semibold(15.0)));
         cell(ui, cells[1], text(size(t.size)));
         match t.status {
-            Status::Downloading | Status::Paused | Status::Checking => {
+            Status::Downloading | Status::Paused | Status::Queued | Status::Checking => {
                 cell_ui(ui, cells[2], |ui| {
                     let color = if t.status == Status::Downloading {
                         TEAL
@@ -1146,7 +1157,7 @@ fn header<C: Copy + PartialEq>(
 fn runs(t: &Torrent) -> bool {
     matches!(
         t.status,
-        Status::Downloading | Status::Seeding | Status::Checking
+        Status::Downloading | Status::Seeding | Status::Checking | Status::Queued
     )
 }
 
@@ -1156,6 +1167,7 @@ fn state(t: &Torrent) -> String {
         Status::Downloading => format!("{}%", (t.progress() * 100.0).floor()),
         Status::Seeding => format!("Seeding, ratio {:.2}", t.ratio()),
         Status::Paused => "Paused".into(),
+        Status::Queued => "Queued".into(),
         Status::Finished => "Finished".into(),
         Status::Error => "Error".into(),
     }

@@ -1378,6 +1378,7 @@ impl Session {
                 info_hash,
                 trackers: trackers.into_iter().collect(),
                 board: board.clone(),
+                file_ranks: Default::default(),
                 files_created: Default::default(),
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,

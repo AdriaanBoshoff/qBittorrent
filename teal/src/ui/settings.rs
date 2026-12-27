@@ -234,6 +234,25 @@ impl SettingsDialog {
                 }
             });
         ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let mut on = s.max_downloads > 0;
+            if checkbox(ui, &mut on, false, "Download at most").changed() {
+                s.max_downloads = if on { 5 } else { 0 };
+            }
+            let mut n = s.max_downloads.max(1);
+            if ui
+                .add_enabled(on, DragValue::new(&mut n).range(1..=100).speed(0.1))
+                .changed()
+            {
+                s.max_downloads = n;
+            }
+            ui.label("torrents at the same time");
+        });
+        note(
+            ui,
+            "The others wait. Torrents with a high priority go first, then the ones you added \
+             first. A torrent that receives nothing for a minute does not keep others waiting.",
+        );
         ui.label(
             dim(
                 "A very low upload limit can also slow down downloads, because others give \

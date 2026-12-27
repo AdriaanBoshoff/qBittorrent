@@ -14,6 +14,7 @@ use teal::{
     engine::{Command, Engine, Event, Health, NewTorrent, Status, Torrent},
     safety::Review,
     settings::{Settings, Sharing},
+    storage::Priority,
     storage::Ratio,
 };
 
@@ -878,4 +879,79 @@ fn move_and_rename(always_copy: bool) {
         delete_files: true,
     });
     wait("the files to go", || (!done.exists()).then_some(()));
+}
+
+#[test]
+fn important_torrents_and_files_come_first() {
+    let temp = tempfile::tempdir().unwrap();
+    let seeders = ["One", "Two"].map(|name| {
+        let source = temp.path().join("source").join(name);
+        std::fs::create_dir_all(&source).unwrap();
+        for (i, file) in ["a.bin", "b.bin", "c.bin"].iter().enumerate() {
+            let seed = 30 + i as u32 + name.len() as u32 * name.as_bytes()[0] as u32;
+            std::fs::write(source.join(file), content(seed, 9_000_000)).unwrap();
+        }
+        seed(&source)
+    });
+    let mut settings = Settings {
+        download_dir: temp.path().join("Downloads"),
+        down_limit: 4000,
+        max_downloads: 1,
+        discovery: false,
+        first_peers: seeders.iter().map(|s| s.address).collect(),
+        ..Default::default()
+    };
+    let engine = start(&temp.path().join("data"), settings.clone());
+    let ids = seeders.each_ref().map(|s| {
+        engine.send(Command::ReviewMagnet(s.magnet.clone()));
+        let review = reviewed(&engine).unwrap();
+        let id = review.info_hash.clone();
+        engine.send(Command::Add(Box::new(NewTorrent {
+            download_dir: settings.download_dir.clone(),
+            folder: review.folder.clone(),
+            paths: review.files.iter().map(|f| f.path.clone()).collect(),
+            wanted: vec![0, 1, 2],
+            reuse_files: false,
+            review,
+        })));
+        added(&engine).unwrap();
+        id
+    });
+    let states = |first: Status, second: Status| {
+        wait(&format!("{first:?} and {second:?}"), || {
+            let all = engine.snapshot().torrents;
+            let status = |id: &String| all.iter().find(|t| t.id == *id).map(|t| t.status);
+            (status(&ids[0]) == Some(first) && status(&ids[1]) == Some(second)).then_some(())
+        })
+    };
+    states(Status::Downloading, Status::Queued);
+    engine.send(Command::SetPriority(ids[1].clone(), Priority::High));
+    states(Status::Queued, Status::Downloading);
+
+    let file = |name: &str| {
+        let all = engine.snapshot().torrents;
+        let t = all.into_iter().find(|t| t.id == ids[1]).unwrap();
+        let i = t.files.iter().position(|f| f.path == name).unwrap();
+        (i, t.file_have[i], t.files[i].len)
+    };
+    let last = file("c.bin").0;
+    engine.send(Command::SetFilePriority {
+        id: ids[1].clone(),
+        files: vec![last],
+        priority: Priority::High,
+    });
+    wait("the important file", || {
+        let (_, have, len) = file("c.bin");
+        (have == len).then_some(())
+    });
+    let (_, have, len) = file("b.bin");
+    assert!(have < len, "b.bin should have come later");
+
+    // A queued torrent can be paused, and then stays so when it is its turn.
+    engine.send(Command::Pause(ids[0].clone()));
+    settings.down_limit = 0;
+    engine.send(Command::Apply(settings));
+    states(Status::Paused, Status::Seeding);
+    engine.send(Command::Resume(ids[0].clone()));
+    states(Status::Seeding, Status::Seeding);
 }

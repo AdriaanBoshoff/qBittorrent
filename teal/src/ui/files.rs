@@ -9,6 +9,7 @@ use super::{
 use crate::{
     engine::{Command, FileRow, Status, Torrent},
     safety,
+    storage::Priority,
 };
 use eframe::egui::{RichText, ScrollArea, Sense, Ui, vec2};
 use std::{collections::HashSet, sync::Arc};
@@ -61,7 +62,20 @@ impl FilesTab {
             .show_rows(ui, HEIGHT, self.rows.len(), |ui, range| {
                 for row in &self.rows[range] {
                     let closed = row.folder.as_ref().map(|f| self.collapsed.contains(f));
-                    let (arrow, change, play, rename) = show_row(ui, t, row, closed);
+                    let Clicked {
+                        arrow,
+                        change,
+                        play,
+                        rename,
+                        priority,
+                    } = show_row(ui, t, row, closed);
+                    if let Some(priority) = priority {
+                        action = Some(Action::Send(Command::SetFilePriority {
+                            id: t.id.clone(),
+                            files: row.files.clone(),
+                            priority,
+                        }));
+                    }
                     if rename {
                         action = Some(Action::Rename {
                             files: row.files.clone(),
@@ -92,14 +106,17 @@ impl FilesTab {
     }
 }
 
+struct Clicked {
+    arrow: bool,
+    change: Option<bool>,
+    play: bool,
+    rename: bool,
+    priority: Option<Priority>,
+}
+
 /// Returns whether the arrow was clicked, the new choice if the checkbox was, and
 /// whether Play and Rename were clicked.
-fn show_row(
-    ui: &mut Ui,
-    t: &Torrent,
-    row: &Row,
-    closed: Option<bool>,
-) -> (bool, Option<bool>, bool, bool) {
+fn show_row(ui: &mut Ui, t: &Torrent, row: &Row, closed: Option<bool>) -> Clicked {
     let have = |i: usize| t.file_have.get(i).copied().unwrap_or(0);
     let wanted = row.files.iter().filter(|i| t.files[**i].wanted);
     let count = wanted.clone().count();
@@ -164,7 +181,15 @@ fn show_row(
         }
     }
     let size_of_all = row.files.iter().map(|i| t.files[*i].len).sum();
-    cell(ui, bytes, dim(size(size_of_all)));
+    // None when the files in a folder have different priorities.
+    let first = t.files[row.files[0]].priority;
+    let same = (row.files.iter().all(|i| t.files[*i].priority == first)).then_some(first);
+    let text = match same.filter(|_| count > 0 && !all_done) {
+        Some(Priority::High) => format!("{}, high", size(size_of_all)),
+        Some(Priority::Low) => format!("{}, low", size(size_of_all)),
+        _ => size(size_of_all),
+    };
+    cell(ui, bytes, dim(text));
     if closed.is_none() && player::can_play(t, row.files[0]) {
         let place = bytes.with_min_x(bytes.right() - 62.0);
         cell_ui(ui, place, |ui| {
@@ -174,13 +199,29 @@ fn show_row(
         });
     }
     let mut rename = false;
-    if row.part.is_some() || t.own_folder.is_some() {
-        response.context_menu(|ui| {
-            if ui.button("Rename…").clicked() {
-                rename = true;
-                ui.close();
-            }
+    let mut priority = None;
+    response.context_menu(|ui| {
+        ui.add_enabled_ui(!all_done, |ui| {
+            ui.menu_button("Priority", |ui| {
+                for (p, name) in Priority::ALL {
+                    if radio(ui, same == Some(p), name).clicked() {
+                        priority = Some(p);
+                        ui.close();
+                    }
+                }
+            });
         });
+        let can_rename = row.part.is_some() || t.own_folder.is_some();
+        if can_rename && ui.button("Rename…").clicked() {
+            rename = true;
+            ui.close();
+        }
+    });
+    Clicked {
+        arrow,
+        change,
+        play,
+        rename,
+        priority,
     }
-    (arrow, change, play, rename)
 }

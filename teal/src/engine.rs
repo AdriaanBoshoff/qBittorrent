@@ -8,7 +8,7 @@ use crate::{
     moving::{self, Progress},
     safety::{self, Review},
     settings::{self, Settings, Sharing},
-    storage::{Layout, Layouts, Ratio, SafeStorageFactory, Temp},
+    storage::{Layout, Layouts, Priority, Ratio, SafeStorageFactory, Temp},
     stream,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -71,6 +71,12 @@ pub enum Command {
     SetRatio(String, Ratio),
     /// Where the torrent is while it is unfinished.
     SetTemp(String, Temp),
+    SetPriority(String, Priority),
+    SetFilePriority {
+        id: String,
+        files: Vec<usize>,
+        priority: Priority,
+    },
     /// Gives a file or folder another name, see `moving::with_name`.
     Rename {
         id: String,
@@ -100,6 +106,8 @@ pub enum Status {
     Downloading,
     Seeding,
     Paused,
+    /// Waits until fewer torrents are downloading.
+    Queued,
     Finished,
     Error,
 }
@@ -109,6 +117,7 @@ pub struct FileRow {
     pub path: String,
     pub len: u64,
     pub wanted: bool,
+    pub priority: Priority,
     /// Filler between files. It is never saved or shown.
     pub padding: bool,
 }
@@ -150,6 +159,7 @@ pub struct Torrent {
     /// The name of the torrent's own folder.
     pub own_folder: Option<String>,
     pub temp_choice: Temp,
+    pub priority: Priority,
     /// It was complete before, so the temporary folder is not used any more.
     pub settled: bool,
     pub moving: Option<Moving>,
@@ -595,6 +605,7 @@ async fn run(
             files: HashMap::new(),
             moves: HashMap::new(),
             failed: HashSet::new(),
+            last_data: HashMap::new(),
             watched: watched.clone(),
             traffic: HashMap::new(),
         };
@@ -634,6 +645,7 @@ async fn run(
                                 new.sharing
                             },
                             temp_dir: new.temp_dir.clone(),
+                            max_downloads: new.max_downloads,
                             stop_at_ratio: new.stop_at_ratio,
                             ratio: new.ratio,
                             ip_details: new.ip_details,
@@ -688,11 +700,16 @@ struct Worker {
     moves: HashMap<String, Move>,
     /// Torrents that could not be moved. Teal tries again after a change.
     failed: HashSet<String>,
+    /// When a downloading torrent received something, or when it started.
+    last_data: HashMap<String, Instant>,
 
     watched: Option<String>,
     /// Bytes received and sent per peer at the last tick, and the speeds since the one before.
     traffic: HashMap<SocketAddr, Traffic>,
 }
+
+/// After this time without any data a torrent does not keep others waiting.
+const STALLED: Duration = Duration::from_secs(60);
 
 /// A copy to another drive. The torrent is paused meanwhile.
 struct Move {
@@ -784,6 +801,7 @@ impl Worker {
                 Err(anyhow::anyhow!("Wait until Teal has moved the files."))
             }
             Command::Pause(id) => match self.find(&id) {
+                Ok(_) if self.queued(&id) => self.layouts.change(&id, |l| l.queued = false),
                 Ok(t) => self.session.pause(&t).await,
                 Err(e) => Err(e),
             },
@@ -799,6 +817,12 @@ impl Worker {
                 self.failed.remove(&id);
                 self.layouts.change(&id, |l| l.temp_choice = temp)
             }
+            Command::SetPriority(id, p) => self.layouts.change(&id, |l| l.priority = p),
+            Command::SetFilePriority {
+                id,
+                files,
+                priority,
+            } => self.set_file_priority(&id, &files, priority),
             Command::Rename {
                 id,
                 files,
@@ -829,6 +853,80 @@ impl Worker {
         let done = tokio::task::block_in_place(|| moving::rename(&self.layouts, id, new))?;
         self.files.remove(id);
         ensure!(done, "This folder is a link to another drive.");
+        Ok(())
+    }
+
+    fn set_file_priority(&mut self, id: &str, files: &[usize], priority: Priority) -> Result<()> {
+        let torrent = self.find(id)?;
+        self.layouts.change(id, |l| {
+            l.file_priority.resize(l.paths.len(), Priority::Normal);
+            for i in files {
+                if let Some(p) = l.file_priority.get_mut(*i) {
+                    *p = priority;
+                }
+            }
+        })?;
+        if let Some(layout) = self.layouts.get(id) {
+            torrent.set_file_ranks(layout.file_ranks());
+        }
+        self.files.remove(id);
+        Ok(())
+    }
+
+    fn queued(&self, id: &str) -> bool {
+        self.layouts.get(id).is_some_and(|l| l.queued)
+    }
+
+    /// Lets the first torrents download and the others wait. One that receives nothing for a
+    /// while goes on, but does not keep others waiting.
+    async fn queue(&mut self) -> Result<()> {
+        let mut list = Vec::new();
+        for t in self.torrents() {
+            let id = t.info_hash().as_string();
+            let Some(layout) = self.layouts.get(&id) else {
+                continue;
+            };
+            let stats = t.stats();
+            let live = matches!(stats.state, TorrentStatsState::Live) && !stats.finished;
+            if live {
+                let down = stats.live.map_or(0, |l| l.download_speed.as_bytes());
+                let last = self
+                    .last_data
+                    .entry(id.clone())
+                    .or_insert_with(Instant::now);
+                if down > 0 {
+                    *last = Instant::now();
+                }
+            } else {
+                self.last_data.remove(&id);
+            }
+            let waits = layout.queued && matches!(stats.state, TorrentStatsState::Paused);
+            if live || waits {
+                let first = waits && stats.finished;
+                list.push((!first, layout.priority, t.id(), waits, id, t));
+            }
+        }
+        list.sort_by_key(|(first, priority, order, ..)| (*first, *priority, *order));
+        let mut free = match self.settings.max_downloads {
+            0 => u32::MAX,
+            n => n,
+        };
+        for (_, _, _, waits, id, t) in list {
+            let slow = |at: &Instant| at.elapsed() > STALLED;
+            if !waits && self.last_data.get(&id).is_some_and(slow) {
+                continue;
+            }
+            if free > 0 {
+                free -= 1;
+                if waits {
+                    self.layouts.change(&id, |l| l.queued = false)?;
+                    self.session.unpause(&t).await?;
+                }
+            } else if !waits {
+                self.layouts.change(&id, |l| l.queued = true)?;
+                self.session.pause(&t).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1174,6 +1272,9 @@ impl Worker {
     }
 
     async fn refresh(&mut self, totals: &mut Totals, geo: &Geo, record: bool) {
+        if record && let Err(e) = self.queue().await {
+            self.out.event(Event::Problem(explain(e)));
+        }
         let mut rows = Vec::new();
         let mut peers_now = Vec::new();
         for t in self.torrents() {
@@ -1196,6 +1297,9 @@ impl Worker {
                 }
             };
             let layout = self.layouts.get(&id);
+            if status == Status::Paused && layout.as_ref().is_some_and(|l| l.queued) {
+                status = Status::Queued;
+            }
             let ratio_rule = layout.as_ref().map(|l| l.ratio).unwrap_or_default();
             let ratio_limit = self.ratio_limit(ratio_rule);
             let enough = ratio_limit.is_some_and(|l| reached(uploaded, stats.total_bytes, l));
@@ -1261,6 +1365,7 @@ impl Worker {
                         .as_ref()
                         .map(|l| l.temp_choice.clone())
                         .unwrap_or_default(),
+                    priority: layout.as_ref().map(|l| l.priority).unwrap_or_default(),
                     settled: layout.as_ref().is_none_or(|l| l.settled),
                     moving,
                     name: layout
@@ -1374,6 +1479,9 @@ fn file_rows(t: &ManagedTorrent, layout: Option<&Layout>) -> Vec<FileRow> {
                     .and_then(|l| l.paths.get(i).cloned())
                     .unwrap_or_else(|| safety::clean(&f.relative_filename.to_string_lossy())),
                 len: f.len,
+                priority: layout
+                    .and_then(|l| l.file_priority.get(i).copied())
+                    .unwrap_or_default(),
                 padding: f.attrs.padding,
                 wanted: !f.attrs.padding && layout.is_none_or(|l| l.wanted.contains(&i)),
             })

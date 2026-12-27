@@ -20,6 +20,7 @@ use teal::{
     history::{History, Period},
     safety::{Review, ReviewFile, risk},
     settings::Settings,
+    storage::Priority,
     ui::{
         App, Dialog, Page, Tab,
         add::{AddDialog, Draft},
@@ -56,6 +57,7 @@ fn torrent(
         path: path.into(),
         len: (size as f64 * share) as u64,
         wanted,
+        priority: Default::default(),
         padding: false,
     };
     let files = vec![
@@ -87,6 +89,7 @@ fn torrent(
         later: None,
         own_folder: Some(name.into()),
         temp_choice: Default::default(),
+        priority: Default::default(),
         settled: false,
         moving: None,
         file_have: files.iter().map(|f| (f.len as f64 * have) as u64).collect(),
@@ -413,7 +416,7 @@ struct Preview {
     out: PathBuf,
 }
 
-const SCENES: [&str; 22] = [
+const SCENES: [&str; 23] = [
     "player",
     "player_waiting",
     "player_music",
@@ -434,6 +437,7 @@ const SCENES: [&str; 22] = [
     "ban",
     "rename_file",
     "moving",
+    "queued",
     "empty",
     "main_tall",
 ];
@@ -490,6 +494,12 @@ impl Preview {
                     name: "Night.mp4".into(),
                     before: "Night.mp4".into(),
                 });
+            }
+            "queued" => {
+                app.tab = Tab::Files;
+                let t = &mut app.snapshot.torrents[0];
+                t.status = Status::Queued;
+                Arc::make_mut(&mut t.files)[1].priority = Priority::High;
             }
             "moving" => {
                 let t = &mut app.snapshot.torrents[0];

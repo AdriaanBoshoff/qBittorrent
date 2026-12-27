@@ -188,6 +188,8 @@ pub struct ManagedTorrentShared {
     pub board: Arc<tracker_comms::TrackerBoard>,
     /// Teal: the files of this torrent may exist, because it made them itself.
     pub(crate) files_created: std::sync::atomic::AtomicBool,
+    /// Teal: files with a lower rank are downloaded first. Files without one have rank 0.
+    pub file_ranks: RwLock<Vec<i8>>,
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
@@ -470,6 +472,14 @@ impl ManagedTorrent {
             Some(g),
             cancellation_token,
         )
+    }
+
+    /// Teal: chooses which files are downloaded first. Works at once.
+    pub fn set_file_ranks(&self, ranks: Vec<i8>) {
+        *self.shared.file_ranks.write() = ranks;
+        if let Some(live) = self.live() {
+            live.sort_files();
+        }
     }
 
     /// Teal: opens the files again, after they moved to another drive.

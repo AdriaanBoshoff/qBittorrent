@@ -57,9 +57,34 @@ pub struct Layout {
     /// Set after a copy to another drive: the originals that must still be deleted.
     #[serde(default)]
     pub leftover: Option<Box<Layout>>,
+    /// Which torrents download first when there are more than the settings allow.
+    #[serde(default)]
+    pub priority: Priority,
+    /// Teal paused the torrent until it is its turn.
+    #[serde(default)]
+    pub queued: bool,
+    /// For each file. Empty while all are normal.
+    #[serde(default)]
+    pub file_priority: Vec<Priority>,
     /// Teal paused the torrent for a move, not the user.
     #[serde(default)]
     pub resume: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Priority {
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
+impl Priority {
+    pub const ALL: [(Self, &'static str); 3] = [
+        (Self::High, "High"),
+        (Self::Normal, "Normal"),
+        (Self::Low, "Low"),
+    ];
 }
 
 /// Where the files of a torrent are while it is unfinished.
@@ -73,6 +98,10 @@ pub enum Temp {
 }
 
 impl Layout {
+    pub fn file_ranks(&self) -> Vec<i8> {
+        self.file_priority.iter().map(|p| *p as i8 - 1).collect()
+    }
+
     /// The folder that has the files now.
     pub fn place(&self) -> &Path {
         self.temp.as_deref().unwrap_or(&self.root)
@@ -281,6 +310,9 @@ impl StorageFactory for SafeStorageFactory {
 
     fn create(&self, shared: &ManagedTorrentShared, meta: &TorrentMetadata) -> Result<SafeStorage> {
         let layout = self.0.get(&shared.info_hash.as_string());
+        if let Some(layout) = &layout {
+            *shared.file_ranks.write() = layout.file_ranks();
+        }
         let names = match &layout {
             Some(l) => {
                 ensure!(
