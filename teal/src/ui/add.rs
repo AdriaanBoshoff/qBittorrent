@@ -6,7 +6,7 @@ use super::{
     tree::{self, Row},
 };
 use crate::{
-    engine::{NewTorrent, plan},
+    model::{EXAMPLE_FOLDER, NewTorrent, plan},
     safety::{self, Review},
 };
 use eframe::egui::{
@@ -223,10 +223,11 @@ impl Draft {
         ui.add_space(8.0);
         ui.label("Save in");
         ui.horizontal(|ui| {
-            let width = ui.available_width() - 97.0;
-            if field(ui, &mut self.download_dir, "D:\\Downloads", width).changed() {
+            let width = ui.available_width() - if cfg!(feature = "window") { 97.0 } else { 24.0 };
+            if field(ui, &mut self.download_dir, EXAMPLE_FOLDER, width).changed() {
                 self.changed();
             }
+            #[cfg(feature = "window")]
             if secondary(ui, "Browse…", true).clicked()
                 && let Some(folder) = rfd::FileDialog::new()
                     .set_directory(self.download_dir.trim())

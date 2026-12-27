@@ -5,7 +5,7 @@ use super::{
     theme::*,
     tree::{self, Row},
 };
-use crate::engine::{Peer, Snapshot, Torrent};
+use crate::model::{Peer, Snapshot, Torrent};
 use eframe::egui::{RichText, ScrollArea, Sense, Ui, vec2};
 use std::{collections::HashSet, net::SocketAddr};
 

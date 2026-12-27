@@ -1,10 +1,7 @@
 //! The Peers tab: who this PC is connected to for the selected torrent.
 
 use super::{header, parts::*, theme::*, widths};
-use crate::{
-    engine::{Me, Peer, Snapshot, Status, Torrent},
-    geo::{Details, GeoState, Network},
-};
+use crate::model::{Details, GeoState, Me, Network, Peer, Snapshot, Status, Torrent};
 use eframe::egui::{
     Align, Color32, Label, Layout, Response, RichText, Role, ScrollArea, Sense, Ui, WidgetInfo,
     vec2,
@@ -172,7 +169,7 @@ pub fn show(
     let mut wanted = false;
     let mut action = None;
     let mut peers = if snapshot.watched.as_ref() == Some(&t.id) {
-        snapshot.peers.clone()
+        snapshot.peers.to_vec()
     } else {
         Vec::new()
     };

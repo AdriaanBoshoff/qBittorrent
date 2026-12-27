@@ -1,5 +1,6 @@
 # Builds Teal and its installer, dist\Teal-Setup-<version>.exe. The same files are also
-# in dist\Teal-<version>.zip, for use without installing.
+# in dist\Teal-<version>.zip, for use without installing, and Teal without a window for
+# Windows servers in dist\Teal-Server-<version>-windows-x86_64.zip.
 # Run with: powershell -ExecutionPolicy Bypass -File package.ps1
 
 $ErrorActionPreference = 'Stop'
@@ -8,8 +9,15 @@ $env:Path += ";$env:USERPROFILE\.cargo\bin"
 
 if (-not (Test-Path player\vlc\libvlc.dll)) { throw 'Run player\get-vlc.ps1 first.' }
 
+# The interface for browsers, which becomes a part of Teal. Git comes with this shell.
+$shell = Join-Path (git --exec-path) '..\..\..\bin\sh.exe'
+& $shell web/build.sh
+if ($LASTEXITCODE -ne 0) { throw 'The interface for browsers was not built.' }
+
 # A separate folder, so this also works while Teal is running from target\release.
-cargo build --release --locked --target-dir target\package -p teal -p teal-player -p teal-setup --bins
+cargo build --release --locked --target-dir target\package -p teal -p teal-player -p teal-setup --bin teal --bin teal-player --bin teal-setup
+if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
+cargo build --release --locked --target-dir target\package-server -p teal --no-default-features --features engine --bin teal-server
 if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
 cargo build --release --locked --target-dir target\package -p teal-setup --example pack
 if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
@@ -39,7 +47,7 @@ $text = New-Object System.Text.StringBuilder
 [void]$text.AppendLine('')
 [void]$text.AppendLine('Font: Hanken Grotesk')
 [void]$text.AppendLine([IO.File]::ReadAllText("$PSScriptRoot\assets\OFL.txt"))
-foreach ($package in ($metadata.packages | Where-Object name -notin 'teal', 'teal-player', 'teal-setup' | Sort-Object name, version)) {
+foreach ($package in ($metadata.packages | Where-Object name -notin 'teal', 'teal-player', 'teal-setup', 'teal-web' | Sort-Object name, version)) {
     [void]$text.AppendLine(('=' * 78))
     [void]$text.AppendLine("$($package.name) $($package.version), licence: $($package.license)")
     [void]$text.AppendLine("$($package.repository)")
@@ -83,4 +91,13 @@ Copy-Item target\package\release\teal-setup.exe "$files\Uninstall.exe"
 $setup = "dist\Teal-Setup-$version.exe"
 target\package\release\examples\pack.exe target\package\release\teal-setup.exe $files $version $setup
 if ($LASTEXITCODE -ne 0) { throw 'Could not make the installer.' }
-Get-FileHash $setup, "$out.zip" -Algorithm SHA256 | Format-List Hash, Path
+# Teal without a window. package-server.sh makes the same for Linux.
+$server = "dist\Teal-Server-$version"
+if (Test-Path $server) { Remove-Item -Recurse -Force $server }
+New-Item -ItemType Directory -Force $server | Out-Null
+Copy-Item target\package-server\release\teal-server.exe, server\install.ps1, "$out\Licences.txt" $server
+Copy-Item server\readme.txt "$server\Read me.txt"
+$server_zip = "$server-windows-x86_64.zip"
+Compress-Archive -Path $server -DestinationPath $server_zip -Force
+
+Get-FileHash $setup, "$out.zip", $server_zip -Algorithm SHA256 | Format-List Hash, Path

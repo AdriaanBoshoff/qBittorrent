@@ -1,11 +1,11 @@
 //! The Trackers tab: where Teal looks for other people with the same torrent.
 
 use super::{parts::*, theme::*, widths};
-use crate::engine::{Command, Snapshot, Status, Torrent, Tracker, TrackerState};
+use crate::history::now;
+use crate::model::{Command, Snapshot, Status, Torrent, Tracker, TrackerState};
 use eframe::egui::{
     Align, Color32, Layout, Response, RichText, Role, ScrollArea, Sense, Ui, WidgetInfo, vec2,
 };
-use std::time::Instant;
 
 const COLUMNS: [((), &str, f32); 6] = [
     ((), "Tracker", 0.30),
@@ -49,7 +49,7 @@ fn values(t: &Tracker, running: bool) -> Row {
     };
     let next = match t.next {
         Some(at) if running => {
-            let left = at.saturating_duration_since(Instant::now()).as_secs();
+            let left = at.saturating_sub(now());
             format!("in {}", duration(left))
         }
         _ => String::new(),
@@ -73,7 +73,10 @@ fn hover(t: &Tracker) -> String {
         lines.push(format!("Last answer: {why}"));
     }
     if let Some(last) = t.last {
-        lines.push(format!("Asked {} ago", duration(last.elapsed().as_secs())));
+        lines.push(format!(
+            "Asked {} ago",
+            duration(now().saturating_sub(last))
+        ));
     }
     lines.join("\n")
 }

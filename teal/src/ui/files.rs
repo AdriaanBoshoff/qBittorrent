@@ -1,15 +1,16 @@
 //! The Files tab: a folder tree with checkboxes that also work during a download.
 
+#[cfg(feature = "window")]
+use super::player;
 use super::{
     parts::*,
-    player,
     theme::*,
     tree::{self, Row},
 };
 use crate::{
-    engine::{Command, FileRow, Status, Torrent},
+    model::Priority,
+    model::{Command, FileRow, Status, Torrent},
     safety,
-    storage::Priority,
 };
 use eframe::egui::{RichText, ScrollArea, Sense, Ui, vec2};
 use std::{collections::HashSet, sync::Arc};
@@ -27,6 +28,7 @@ pub struct FilesTab {
 
 pub enum Action {
     Send(Command),
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
     Play(usize),
     Rename {
         files: Vec<usize>,
@@ -122,7 +124,9 @@ fn show_row(ui: &mut Ui, t: &Torrent, row: &Row, closed: Option<bool>) -> Clicke
     let count = wanted.clone().count();
     let done = wanted.clone().filter(|i| have(**i) >= t.files[**i].len);
     let all_done = done.count() == row.files.len();
-    let (mut arrow, mut change, mut play) = (false, None, false);
+    let (mut arrow, mut change) = (false, None);
+    #[cfg_attr(not(feature = "window"), expect(unused_mut))]
+    let mut play = false;
 
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click());
@@ -190,6 +194,7 @@ fn show_row(ui: &mut Ui, t: &Torrent, row: &Row, closed: Option<bool>) -> Clicke
         _ => size(size_of_all),
     };
     cell(ui, bytes, dim(text));
+    #[cfg(feature = "window")]
     if closed.is_none() && player::can_play(t, row.files[0]) {
         let place = bytes.with_min_x(bytes.right() - 62.0);
         cell_ui(ui, place, |ui| {

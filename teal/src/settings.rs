@@ -1,4 +1,7 @@
-use crate::web::WebPanel;
+use crate::{
+    model::{EXAMPLE_FOLDER, full_path},
+    web::WebPanel,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -105,9 +108,16 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
+        #[cfg(feature = "engine")]
         let downloads = directories::UserDirs::new()
-            .and_then(|d| d.download_dir().map(Path::to_owned))
+            .map(|d| match d.download_dir() {
+                Some(folder) => folder.to_owned(),
+                // Servers have no such folder.
+                None => d.home_dir().join("Downloads"),
+            })
             .unwrap_or_else(|| PathBuf::from("."));
+        #[cfg(not(feature = "engine"))]
+        let downloads = PathBuf::new();
         Self {
             download_dir: downloads.join("Torrents"),
             temp_dir: None,
@@ -136,17 +146,31 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    pub fn check(&self) -> Result<()> {
+        let folders = [Some(&self.download_dir), self.temp_dir.as_ref()];
+        anyhow::ensure!(
+            folders.into_iter().flatten().all(|f| full_path(f)),
+            "Choose a full folder path, such as {EXAMPLE_FOLDER}."
+        );
+        self.proxy.url()?;
+        self.web.check()
+    }
+}
+
 /// Where settings and the torrent list are kept. TEAL_DATA_DIR overrides it.
+#[cfg(feature = "engine")]
 pub fn data_path() -> Result<PathBuf> {
     Ok(match std::env::var_os("TEAL_DATA_DIR") {
         Some(dir) => PathBuf::from(dir),
         None => directories::ProjectDirs::from("", "", "Teal")
-            .context("Windows did not report a folder for app data.")?
+            .context("There is no folder for app data.")?
             .data_local_dir()
             .to_owned(),
     })
 }
 
+#[cfg(feature = "engine")]
 pub fn data_dir() -> Result<PathBuf> {
     let dir = data_path()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("Could not create {}", dir.display()))?;
@@ -190,7 +214,7 @@ const REQUEST: &str = "open.json";
 const QUIT: &str = "quit";
 
 /// Everything Teal keeps in its data folder.
-pub const DATA_FILES: [&str; 14] = [
+pub const DATA_FILES: [&str; 15] = [
     "settings.json",
     "layouts.json",
     "uploaded.json",
@@ -205,6 +229,8 @@ pub const DATA_FILES: [&str; 14] = [
     QUIT,
     "session",
     "ip-details",
+    // Only for a moment, while a block list arrives from a browser.
+    "import",
 ];
 
 /// Two copies using the same torrent list would damage it, so one holds this lock.

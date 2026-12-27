@@ -33,9 +33,33 @@ async function ask(path, body) {
   return content;
 }
 
+// The full interface is a program of its own. Phones get the simple page, unless asked otherwise.
+const simple = $("simple");
+simple.checked = innerWidth < 760;
+async function startFull() {
+  $("sign-in").hidden = true;
+  $("loading").hidden = false;
+  try {
+    const teal = await import("./teal.js");
+    await teal.default({ module_or_path: "teal.wasm" });
+    $("teal").hidden = false;
+    await teal.start();
+    $("loading").hidden = true;
+    return true;
+  } catch (e) {
+    console.error(e);
+    $("teal").hidden = true;
+    $("loading").hidden = true;
+    simple.checked = true;
+    $("notice").textContent = "This browser can't show the full interface, so this is the simple page.";
+    return false;
+  }
+}
+
 let open = null;      // the torrent whose details are shown
 let files = [];
 let timer = 0;
+let first = true;
 let admin = false;
 let removing = null;
 const rows = new Map();
@@ -54,6 +78,7 @@ async function refresh() {
   clearTimeout(timer);
   try {
     const s = await ask("state");
+    if ($("panel").hidden && !simple.checked && await startFull()) return;
     $("sign-in").hidden = true;
     $("panel").hidden = false;
     admin = s.admin;
@@ -62,7 +87,8 @@ async function refresh() {
     const sum = (key) => s.torrents.reduce((n, t) => n + t[key], 0);
     $("speed").textContent = s.online
       ? `${size(sum("down"))}/s down, ${size(sum("up"))}/s up` : "Teal is offline";
-    $("notice").textContent = "";
+    if (!first) $("notice").textContent = "";
+    first = false;
     $("empty").hidden = s.torrents.length > 0;
     const seen = new Set();
     s.torrents.forEach((t, i) => {

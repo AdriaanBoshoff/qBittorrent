@@ -2,6 +2,7 @@
 //! At every moment the saved layout tells where the files are, also after a power cut.
 
 use crate::{
+    model::local,
     safety::{check_name, check_paths, mark_from_internet},
     storage::{Layout, Layouts, clean_folders, refuse_links},
 };
@@ -32,13 +33,13 @@ fn exists(path: &Path) -> bool {
 fn moves(old: &Layout, new: &Layout) -> Result<Vec<(PathBuf, PathBuf)>> {
     let mut out = Vec::new();
     for id in 0..old.paths.len() {
-        let (from, to) = (old.on_disk(id), new.on_disk(id));
-        refuse_links(old.place(), Path::new(&from))?;
-        refuse_links(new.place(), Path::new(&to))?;
+        let (from, to) = (local(&old.on_disk(id)), local(&new.on_disk(id)));
+        refuse_links(old.place(), &from)?;
+        refuse_links(new.place(), &to)?;
         let (from, to) = (old.place().join(from), new.place().join(to));
         if from != to && exists(&from) {
             // Only capitals change: that is the same file on Windows.
-            let same = from.as_os_str().eq_ignore_ascii_case(&to);
+            let same = cfg!(windows) && from.as_os_str().eq_ignore_ascii_case(&to);
             ensure!(
                 same || !exists(&to),
                 "{} already exists. Move or rename it first.",
@@ -179,8 +180,8 @@ fn copy_file(from: &Path, to: &Path, progress: &Progress) -> Result<()> {
 /// were renamed already.
 fn undo(old: &Layout, new: &Layout) {
     for id in 0..old.paths.len() {
-        let from = old.place().join(old.on_disk(id));
-        let to = new.place().join(new.on_disk(id));
+        let from = old.place().join(local(&old.on_disk(id)));
+        let to = new.place().join(local(&new.on_disk(id)));
         if from == to {
             continue;
         }
@@ -209,8 +210,8 @@ pub fn forget_old(layouts: &Layouts, id: &str) -> Result<()> {
         return Ok(());
     };
     for file in 0..old.paths.len() {
-        let from = old.place().join(old.on_disk(file));
-        let to = layout.place().join(layout.on_disk(file));
+        let from = old.place().join(local(&old.on_disk(file)));
+        let to = layout.place().join(local(&layout.on_disk(file)));
         let size = |p: &Path| std::fs::metadata(p).ok().map(|m| m.len());
         if from != to && size(&from).is_some() && size(&from) == size(&to) {
             std::fs::remove_file(&from)
@@ -290,7 +291,7 @@ mod tests {
         let layouts = Layouts::open(temp.path().join("layouts.json")).unwrap();
         let layout = Layout {
             title: "Pack".into(),
-            root: temp.path().join("Done\\Pack"),
+            root: temp.path().join("Done/Pack"),
             paths: ["a.txt", "sub\\b.txt", "sub\\c.txt"]
                 .map(String::from)
                 .into(),
@@ -298,7 +299,7 @@ mod tests {
             ..Default::default()
         };
         for id in 0..3 {
-            let path = layout.place().join(layout.on_disk(id));
+            let path = layout.place().join(local(&layout.on_disk(id)));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let mut text = vec![0; 3 << 20];
             text[id * 1000] = 7;
@@ -310,7 +311,7 @@ mod tests {
 
     fn in_place(layout: &Layout) -> bool {
         (0..3).all(|id| {
-            std::fs::read(layout.place().join(layout.on_disk(id)))
+            std::fs::read(layout.place().join(local(&layout.on_disk(id))))
                 .is_ok_and(|t| t.len() == 3 << 20 && t[id * 1000] == 7)
         })
     }
@@ -319,7 +320,7 @@ mod tests {
     fn moves_between_folders_and_drives() {
         let (temp, layouts, old) = setup();
         let mut new = old.clone();
-        new.temp = Some(temp.path().join("Unfinished\\Pack"));
+        new.temp = Some(temp.path().join("Unfinished/Pack"));
         assert!(rename(&layouts, "x", new.clone()).unwrap());
         assert!(in_place(&new) && !old.root.exists());
 
@@ -343,7 +344,7 @@ mod tests {
         let mut new = old.clone();
         new.temp = Some(temp.path().join("Other"));
         std::fs::create_dir_all(new.place().join("sub")).unwrap();
-        let mine = new.place().join("sub\\b.txt");
+        let mine = new.place().join("sub/b.txt");
         std::fs::write(&mine, "mine").unwrap();
         for result in [
             rename(&layouts, "x", new.clone()).map(|_| ()),

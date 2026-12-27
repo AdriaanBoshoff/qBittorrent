@@ -15,6 +15,7 @@
     <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
     <p class="problem" role="alert"></p>
     <button class="main">Sign in</button>
+    <label class="check"><input type="checkbox" id="simple"> Simple page, for small screens</label>
   </form>
 </main>
 
@@ -30,6 +31,9 @@
   <ul id="torrents"></ul>
   <p id="empty" hidden>No torrents yet.</p>
 </div>
+
+<canvas id="teal" hidden></canvas>
+<p id="loading" hidden>Loading Teal…</p>
 
 <dialog id="add">
   <form id="find">

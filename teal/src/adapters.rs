@@ -1,11 +1,12 @@
-//! The network adapters of this PC, such as Ethernet, Wi-Fi or a VPN.
+//! The network adapters of the computer that Teal runs on, such as Ethernet, Wi-Fi or a VPN.
 
-use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use std::{collections::BTreeMap, net::IpAddr};
 
-/// The names Windows shows, each with its addresses. Those without an address are not
+/// The names the system shows, each with its addresses. Those without an address are not
 /// connected, so they are left out.
+#[cfg(feature = "engine")]
 pub fn all() -> BTreeMap<String, Vec<IpAddr>> {
+    use network_interface::{NetworkInterface, NetworkInterfaceConfig};
     let mut out: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
     for adapter in NetworkInterface::show().unwrap_or_default() {
         let addresses = adapter.addr.iter().map(|a| a.ip()).filter(|ip| match ip {
@@ -18,6 +19,12 @@ pub fn all() -> BTreeMap<String, Vec<IpAddr>> {
         }
     }
     out
+}
+
+/// Teal sent these to the browser.
+#[cfg(not(feature = "engine"))]
+pub fn all() -> BTreeMap<String, Vec<IpAddr>> {
+    crate::engine::adapters()
 }
 
 /// The address to use on an adapter. IPv4 when it has both, because IPv6 ones change often.

@@ -182,7 +182,7 @@ pub fn date(time: u64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let (year, month, day) = crate::geo::civil((time / 86_400) as i64);
+    let (year, month, day) = crate::history::civil((time / 86_400) as i64);
     format!("{day} {} {year}", MONTHS[(month - 1) as usize])
 }
 

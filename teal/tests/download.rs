@@ -198,11 +198,11 @@ fn downloads_renames_skips_resumes_and_removes() {
     // Existing files are never overwritten silently.
     let root = downloads.join("Renamed");
     std::fs::create_dir_all(root.join("Films")).unwrap();
-    std::fs::write(root.join("Films\\My film.mkv"), "mine").unwrap();
+    std::fs::write(root.join("Films/My film.mkv"), "mine").unwrap();
     engine.send(new(&review, "Renamed"));
     assert!(added(&engine).unwrap_err().contains("already exists"));
     assert_eq!(
-        std::fs::read(root.join("Films\\My film.mkv")).unwrap(),
+        std::fs::read(root.join("Films/My film.mkv")).unwrap(),
         b"mine"
     );
     std::fs::remove_dir_all(&root).unwrap();
@@ -211,18 +211,12 @@ fn downloads_renames_skips_resumes_and_removes() {
     assert_eq!(added(&engine).unwrap(), "Renamed");
     let t = wait_for(&engine, Status::Seeding);
     assert_eq!((t.name.as_str(), t.progress()), ("Renamed", 1.0));
-    assert_eq!(
-        std::fs::read(root.join("Films\\My film.mkv")).unwrap(),
-        film
-    );
-    assert_eq!(
-        std::fs::read(root.join("extras\\notes.txt")).unwrap(),
-        notes
-    );
+    assert_eq!(std::fs::read(root.join("Films/My film.mkv")).unwrap(), film);
+    assert_eq!(std::fs::read(root.join("extras/notes.txt")).unwrap(), notes);
     assert!(!root.join("setup.exe").exists() && !root.join("film.mkv").exists());
     #[cfg(windows)]
     {
-        let mark = root.join("Films\\My film.mkv:Zone.Identifier");
+        let mark = root.join("Films/My film.mkv:Zone.Identifier");
         assert!(std::fs::read_to_string(mark).unwrap().contains("ZoneId=3"));
     }
 
@@ -414,8 +408,9 @@ fn shares_while_downloading(sharing: Sharing) -> (u64, u64) {
             return None;
         }
         s.peers
-            .into_iter()
+            .iter()
             .find(|p| p.down > 0 && s.torrents[0].have > 2_000_000)
+            .cloned()
     });
     assert_eq!(peer.address, seeder.address);
     assert!(peer.seeding && peer.progress == 1.0 && peer.received > 0);
@@ -486,7 +481,7 @@ fn change_the_choice(restart: bool) {
     ];
     let names = ["a.bin", "more\\b.bin", "more\\c.bin"];
     for (name, bytes) in names.iter().zip(&parts) {
-        std::fs::write(source.join(name), bytes).unwrap();
+        std::fs::write(source.join(name.replace("\\", "/")), bytes).unwrap();
     }
     let seeder = seed(&source);
     let file = temp.path().join("pack.torrent");
@@ -545,7 +540,7 @@ fn change_the_choice(restart: bool) {
     wait("the new choice", || {
         (wanted(&engine) == others).then_some(())
     });
-    assert!(root.join("more\\b.bin").exists() && !root.join("a.bin").exists());
+    assert!(root.join("more/b.bin").exists() && !root.join("a.bin").exists());
     // At least one file must stay.
     select(&engine, vec![b, c], false);
     wait("a refusal", || match engine.events.try_recv() {
@@ -558,8 +553,8 @@ fn change_the_choice(restart: bool) {
     let t = wait_for(&engine, Status::Finished);
     assert!(t.file_have[a] < parts[0].len() as u64, "it was not stopped");
     let kept = t.file_have[a];
-    assert_eq!(std::fs::read(root.join("more\\b.bin")).unwrap(), parts[1]);
-    assert_eq!(std::fs::read(root.join("more\\c.bin")).unwrap(), parts[2]);
+    assert_eq!(std::fs::read(root.join("more/b.bin")).unwrap(), parts[1]);
+    assert_eq!(std::fs::read(root.join("more/c.bin")).unwrap(), parts[2]);
 
     // Finished files stay when their box is cleared, also after a restart.
     select(&engine, vec![b], false);
@@ -683,6 +678,7 @@ fn a_film_can_be_read_while_it_downloads() {
 }
 
 /// Windows starts a program only when nobody has it open for writing. This asks the same.
+#[cfg(windows)]
 fn can_start(path: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
     const READ_OR_DELETE: u32 = 1 | 4;
@@ -693,6 +689,7 @@ fn can_start(path: &Path) -> bool {
         .is_ok()
 }
 
+#[cfg(windows)]
 #[test]
 fn finished_files_can_be_used_while_teal_shares_them() {
     let temp = tempfile::tempdir().unwrap();
@@ -799,11 +796,11 @@ fn files_move_between_drives_during_a_download() {
 
 fn move_and_rename(always_copy: bool) {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("source\\Pack");
+    let source = temp.path().join("source/Pack");
     std::fs::create_dir_all(source.join("sub")).unwrap();
     let parts = [content(21, 6_000_000), content(22, 1_500_000)];
     std::fs::write(source.join("a.bin"), &parts[0]).unwrap();
-    std::fs::write(source.join("sub\\b.bin"), &parts[1]).unwrap();
+    std::fs::write(source.join("sub/b.bin"), &parts[1]).unwrap();
     let seeder = seed(&source);
     let data = temp.path().join("data");
     let mut settings = Settings {
@@ -867,7 +864,7 @@ fn move_and_rename(always_copy: bool) {
         });
     }
     let t = running(&engine, "the new names", &|t| t.name == "Renamed");
-    assert!(t.folder.join("better.bin").exists() && t.folder.join("extra\\b.bin").exists());
+    assert!(t.folder.join("better.bin").exists() && t.folder.join("extra/b.bin").exists());
     assert!(t.have < t.size, "it finished too early to test anything");
     settings.down_limit = 0;
     engine.send(Command::Apply(Box::new(settings.clone())));
@@ -877,7 +874,7 @@ fn move_and_rename(always_copy: bool) {
     });
     assert_eq!((t.later, t.settled), (None, true));
     assert!(std::fs::read(done.join("better.bin")).unwrap() == parts[0]);
-    assert!(std::fs::read(done.join("extra\\b.bin")).unwrap() == parts[1]);
+    assert!(std::fs::read(done.join("extra/b.bin")).unwrap() == parts[1]);
     assert_eq!(std::fs::read_dir(&unfinished).unwrap().count(), 0);
     drop(engine);
     let engine = start(&data, settings.clone());
@@ -1037,7 +1034,7 @@ fn proxy() -> (u16, Arc<std::sync::Mutex<Vec<SocketAddr>>>) {
 #[test]
 fn a_proxy_carries_every_connection() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("source\\Pack");
+    let source = temp.path().join("source/Pack");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("a.bin"), content(40, 2_000_000)).unwrap();
     let seeder = seed(&source);
@@ -1090,7 +1087,7 @@ fn a_wrong_proxy_or_a_missing_adapter_keeps_teal_offline() {
 #[test]
 fn one_adapter_is_enough() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("source\\Pack");
+    let source = temp.path().join("source/Pack");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("a.bin"), content(41, 2_000_000)).unwrap();
     let seeder = seed(&source);
@@ -1131,7 +1128,7 @@ fn greeting(listener: &std::net::TcpListener) -> (Vec<u8>, Vec<u8>) {
 #[test]
 fn peers_are_told_as_little_as_chosen() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("source\\Pack");
+    let source = temp.path().join("source/Pack");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("a.bin"), content(42, 9_000_000)).unwrap();
     let seeder = seed(&source);

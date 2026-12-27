@@ -20,6 +20,7 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     settings.web.on = true;
+    settings.web.https = std::env::var_os("TEAL_HTTP").is_none();
     settings.web.port = arguments.next().unwrap_or("8443".into()).parse()?;
     set_user(&mut settings.web, "sam", "only for testing", true)?;
     set_user(&mut settings.web, "guest", "only for testing", false)?;

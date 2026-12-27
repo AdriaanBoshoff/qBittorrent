@@ -1,0 +1,38 @@
+[Unit]
+Description=Teal, a BitTorrent client with a web panel
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=teal
+Group=teal
+Environment=HOME=/var/lib/teal
+ExecStart=/usr/local/bin/teal-server --data /var/lib/teal/data run
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=40
+UMask=0027
+LimitNOFILE=65536
+
+# Teal needs the network and its folders, nothing else.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=full
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

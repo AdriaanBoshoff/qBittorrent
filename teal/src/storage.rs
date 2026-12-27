@@ -1,6 +1,8 @@
 //! Puts the user's own names and choices between the library and the disk.
 
+pub use crate::model::{Layout, Priority, Ratio, Temp};
 use crate::{
+    model::{local, skipped, stored},
     safety::{check_paths, mark_from_internet},
     settings,
 };
@@ -12,7 +14,6 @@ use librqbit::{
         filesystem::FilesystemStorageFactory,
     },
 };
-use serde::{Deserialize, Serialize};
 use std::{
     any::TypeId,
     collections::{BTreeSet, HashMap},
@@ -20,124 +21,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-
-/// When sharing a finished torrent ends.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub enum Ratio {
-    #[default]
-    AsInSettings,
-    NoLimit,
-    At(f32),
-}
-
-/// How one torrent is laid out on disk, and what the user chose for it.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Layout {
-    pub title: String,
-    pub root: PathBuf,
-    /// Path of each file under `root`, in torrent order.
-    pub paths: Vec<String>,
-    pub wanted: Vec<usize>,
-    /// Set while files move after a changed choice. `wanted` then holds the old and new files.
-    #[serde(default)]
-    pub moving: bool,
-    #[serde(default)]
-    pub ratio: Ratio,
-    /// Where the files are while the torrent is unfinished, if that is not `root`.
-    #[serde(default)]
-    pub temp: Option<PathBuf>,
-    #[serde(default)]
-    pub temp_choice: Temp,
-    /// The torrent was complete before, so it never goes back to the temporary folder.
-    #[serde(default)]
-    pub settled: bool,
-    /// Set during a move: how the layout will be afterwards.
-    #[serde(default)]
-    pub going: Option<Box<Layout>>,
-    /// Set after a copy to another drive: the originals that must still be deleted.
-    #[serde(default)]
-    pub leftover: Option<Box<Layout>>,
-    /// Which torrents download first when there are more than the settings allow.
-    #[serde(default)]
-    pub priority: Priority,
-    /// Teal paused the torrent until it is its turn.
-    #[serde(default)]
-    pub queued: bool,
-    /// For each file. Empty while all are normal.
-    #[serde(default)]
-    pub file_priority: Vec<Priority>,
-    /// Teal paused the torrent for a move, not the user.
-    #[serde(default)]
-    pub resume: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum Priority {
-    High,
-    #[default]
-    Normal,
-    Low,
-}
-
-impl Priority {
-    pub const ALL: [(Self, &'static str); 3] = [
-        (Self::High, "High"),
-        (Self::Normal, "Normal"),
-        (Self::Low, "Low"),
-    ];
-}
-
-/// Where the files of a torrent are while it is unfinished.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub enum Temp {
-    #[default]
-    AsInSettings,
-    /// In their final folder.
-    Off,
-    At(PathBuf),
-}
-
-impl Layout {
-    pub fn file_ranks(&self) -> Vec<i8> {
-        self.file_priority.iter().map(|p| *p as i8 - 1).collect()
-    }
-
-    /// The folder that has the files now.
-    pub fn place(&self) -> &Path {
-        self.temp.as_deref().unwrap_or(&self.root)
-    }
-
-    /// Takes over where the files are, and their names.
-    pub fn take_place(&mut self, from: Layout) {
-        (self.title, self.root, self.temp) = (from.title, from.root, from.temp);
-        self.paths = from.paths;
-        (self.going, self.leftover) = (None, None);
-    }
-
-    /// The chosen download folder, and the name of the torrent's own folder in it.
-    pub fn dir(&self) -> (&Path, Option<&str>) {
-        let own = self.root.file_name().and_then(|n| n.to_str());
-        let single = self.paths.len() == 1 && self.paths[0] == self.title;
-        match (own, self.root.parent()) {
-            (Some(own), Some(parent)) if own == self.title && !single => (parent, Some(own)),
-            _ => (&self.root, None),
-        }
-    }
-
-    /// Pieces can span two files, so parts of an unwanted file may still arrive.
-    /// They go into a neutral file that can't be opened by accident.
-    pub fn on_disk(&self, id: usize) -> String {
-        if self.wanted.contains(&id) {
-            self.paths[id].clone()
-        } else {
-            skipped(id)
-        }
-    }
-}
-
-fn skipped(id: usize) -> String {
-    format!(".teal-skipped\\{id}.part")
-}
 
 pub struct Layouts {
     file: PathBuf,
@@ -161,7 +44,7 @@ impl Layouts {
 
     fn name(&self, info_hash: &str, id: usize) -> Option<PathBuf> {
         let map = self.map.lock().unwrap();
-        map.get(info_hash).map(|l| l.on_disk(id).into())
+        map.get(info_hash).map(|l| local(&l.on_disk(id)))
     }
 
     /// Changes which files are wanted and moves them to match. The library keeps the
@@ -210,8 +93,9 @@ impl Layouts {
 }
 
 fn move_file(root: &Path, from: &str, to: &str) -> Result<()> {
-    refuse_links(root, Path::new(from))?;
-    refuse_links(root, Path::new(to))?;
+    let (from, to) = (local(from), local(to));
+    refuse_links(root, &from)?;
+    refuse_links(root, &to)?;
     let (from, to) = (root.join(from), root.join(to));
     ensure!(
         std::fs::symlink_metadata(&to).is_err(),
@@ -245,7 +129,7 @@ fn move_files(old: &Layout, new: &Layout) -> Result<()> {
         }
     }
     for (from, _) in &moves {
-        for folder in Path::new(from).ancestors().skip(1) {
+        for folder in local(from).ancestors().skip(1) {
             // Only removes empty folders.
             if folder == Path::new("") || std::fs::remove_dir(old.place().join(folder)).is_err() {
                 break;
@@ -258,7 +142,7 @@ fn move_files(old: &Layout, new: &Layout) -> Result<()> {
 /// Removes the folders of a layout that are empty now. The chosen download folder stays.
 pub fn clean_folders(layout: &Layout) {
     let names: Vec<PathBuf> = (0..layout.paths.len())
-        .map(|id| layout.on_disk(id).into())
+        .map(|id| local(&layout.on_disk(id)))
         .collect();
     let folders: BTreeSet<&Path> = names
         .iter()
@@ -277,8 +161,8 @@ pub fn clean_folders(layout: &Layout) {
 fn repair(layout: &Layout) -> Result<()> {
     for id in &layout.wanted {
         let (part, real) = (skipped(*id), &layout.paths[*id]);
-        let missing = std::fs::symlink_metadata(layout.place().join(real)).is_err();
-        if missing && layout.place().join(&part).is_file() {
+        let missing = std::fs::symlink_metadata(layout.place().join(local(real))).is_err();
+        if missing && layout.place().join(local(&part)).is_file() {
             move_file(layout.place(), &part, real)?;
         }
     }
@@ -326,7 +210,7 @@ impl StorageFactory for SafeStorageFactory {
             None => meta
                 .file_infos
                 .iter()
-                .map(|f| f.relative_filename.to_string_lossy().into_owned())
+                .map(|f| stored(&f.relative_filename))
                 .collect(),
         };
         // Checked again here, right before use, in case the saved list was changed.
@@ -423,7 +307,7 @@ impl TorrentStorage for SafeStorage {
     fn remove_file(&self, id: usize, _original: &Path) -> Result<()> {
         match self.layouts.get(&self.info_hash) {
             Some(layout) => Ok(std::fs::remove_file(
-                layout.place().join(layout.on_disk(id)),
+                layout.place().join(local(&layout.on_disk(id))),
             )?),
             None => self.inner.remove_file(id, &self.name(id)),
         }
@@ -488,7 +372,7 @@ mod tests {
 
     fn put(layout: &Layout) {
         for id in 0..layout.paths.len() {
-            let path = layout.root.join(layout.on_disk(id));
+            let path = layout.root.join(local(&layout.on_disk(id)));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, id.to_string()).unwrap();
         }
@@ -496,7 +380,7 @@ mod tests {
 
     fn in_place(layout: &Layout) -> bool {
         (0..layout.paths.len()).all(|id| {
-            std::fs::read_to_string(layout.root.join(layout.on_disk(id)))
+            std::fs::read_to_string(layout.root.join(local(&layout.on_disk(id))))
                 .is_ok_and(|t| t == id.to_string())
         })
     }
@@ -517,11 +401,11 @@ mod tests {
 
         // Someone else's file is never replaced, and nothing moves halfway.
         std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::write(root.join("sub\\c.txt"), "mine").unwrap();
+        std::fs::write(root.join("sub/c.txt"), "mine").unwrap();
         let error = layouts.select("x", vec![0, 1, 2]).unwrap_err();
         assert!(error.to_string().contains("already exists"));
         assert!(in_place(&layout(&root, &[0])));
-        assert_eq!(std::fs::read(root.join("sub\\c.txt")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(root.join("sub/c.txt")).unwrap(), b"mine");
         let now = layouts.get("x").unwrap();
         assert!(now.wanted == [0] && !now.moving);
     }

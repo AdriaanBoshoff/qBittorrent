@@ -1,22 +1,24 @@
 //! Every torrent passes through this file before the BitTorrent library sees it.
 //! Torrent files, magnet links and the names inside them are written by strangers.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    ops::Range,
     path::{Path, PathBuf},
 };
-use url::{Host, Url};
 
 pub const MAX_TORRENT_BYTES: usize = 20 * 1024 * 1024;
+#[cfg(feature = "engine")]
 const MAX_MAGNET_LEN: usize = 16 * 1024;
+#[cfg(feature = "engine")]
 const MAX_DEPTH: usize = 32;
+#[cfg(feature = "engine")]
 const MAX_FILES: usize = 50_000;
+#[cfg(feature = "engine")]
 const MAX_TRACKERS: usize = 50;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReviewFile {
     pub path: String,
     pub len: u64,
@@ -27,7 +29,7 @@ pub struct ReviewFile {
 }
 
 /// A checked torrent that is ready to show to the user. Nothing is on disk yet.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Review {
     pub info_hash: String,
     pub name: String,
@@ -38,6 +40,7 @@ pub struct Review {
     pub private: bool,
     pub dropped_trackers: usize,
     /// The torrent rebuilt from checked parts only.
+    #[serde(skip)]
     pub bytes: Vec<u8>,
 }
 
@@ -47,292 +50,6 @@ impl Review {
             Some(folder) => download_dir.join(folder),
             None => download_dir.to_owned(),
         }
-    }
-}
-
-// ---- Torrent files -------------------------------------------------------
-
-pub fn review_torrent(bytes: &[u8], extra_trackers: &[String]) -> Result<Review> {
-    ensure!(
-        bytes.len() <= MAX_TORRENT_BYTES,
-        "This torrent file is too large."
-    );
-    let outline = scan(bytes).context("This is not a valid torrent file.")?;
-    let (trackers, dropped_trackers) = safe_trackers(
-        outline
-            .trackers
-            .iter()
-            .chain(extra_trackers)
-            .map(String::as_str),
-    );
-    let bytes = rebuild(&bytes[outline.info], &trackers);
-
-    let torrent =
-        librqbit::torrent_from_bytes(&bytes).context("This torrent file could not be read.")?;
-    let info_hash = torrent.info_hash.as_string();
-    let info = torrent
-        .info
-        .data
-        .validate()
-        .context("This torrent is not safe to add.")?;
-
-    let single = info.info().files.is_none();
-    let raw_name = info.name().map(|n| n.into_owned());
-    let folder = if single {
-        None
-    } else {
-        let folder = raw_name.clone().unwrap_or_else(|| info_hash.clone());
-        check_component(&folder)?;
-        Some(folder)
-    };
-
-    let mut files = Vec::new();
-    let mut total = 0u64;
-    for file in info.iter_file_details() {
-        ensure!(files.len() < MAX_FILES, "This torrent has too many files.");
-        ensure!(
-            !file.attrs().symlink,
-            "This torrent contains links to other files."
-        );
-        let parts = file.filename.to_vec();
-        for part in &parts {
-            check_component(part)?;
-        }
-        let path = parts.join("\\");
-        total = total
-            .checked_add(file.len)
-            .context("This torrent reports an impossible size.")?;
-        files.push(ReviewFile {
-            padding: file.attrs().padding,
-            risk: parts.last().and_then(|n| risk(n)),
-            path: clean(&path),
-            len: file.len,
-        });
-    }
-
-    check_paths(files.iter().filter(|f| !f.padding).map(|f| f.path.as_str()))?;
-
-    let name = clean(&raw_name.unwrap_or_else(|| "Unnamed torrent".into()));
-    let private = info.info().private;
-    Ok(Review {
-        info_hash,
-        name,
-        folder,
-        files,
-        total,
-        private,
-        dropped_trackers,
-        bytes,
-    })
-}
-
-struct Outline {
-    info: Range<usize>,
-    trackers: Vec<String>,
-}
-
-/// Reads the outer layer of a torrent file. It uses no recursion, so deeply
-/// nested input cannot overflow the stack here or in the library later.
-fn scan(b: &[u8]) -> Result<Outline> {
-    ensure!(b.first() == Some(&b'd'), "not a dictionary");
-    let (mut pos, mut info, mut trackers) = (1, None, Vec::new());
-    loop {
-        if *b.get(pos).context("cut short")? == b'e' {
-            ensure!(pos + 1 == b.len(), "unexpected data at the end");
-            break;
-        }
-        let key = string(b, &mut pos)?;
-        let start = pos;
-        let strings = skip_value(b, &mut pos)?;
-        match key {
-            b"info" => {
-                ensure!(info.is_none() && b[start] == b'd', "bad info section");
-                info = Some(start..pos);
-            }
-            b"announce" | b"announce-list" => trackers.extend(
-                strings
-                    .into_iter()
-                    .filter_map(|r| std::str::from_utf8(&b[r]).ok())
-                    .map(str::to_owned),
-            ),
-            _ => {}
-        }
-    }
-    Ok(Outline {
-        info: info.context("no info section")?,
-        trackers,
-    })
-}
-
-fn string<'a>(b: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
-    let colon = b[*pos..]
-        .iter()
-        .take(12)
-        .position(|c| *c == b':')
-        .context("bad string")?
-        + *pos;
-    let digits = &b[*pos..colon];
-    ensure!(
-        !digits.is_empty() && digits.iter().all(u8::is_ascii_digit),
-        "bad string length"
-    );
-    let len: usize = std::str::from_utf8(digits)?.parse()?;
-    let end = (colon + 1)
-        .checked_add(len)
-        .filter(|e| *e <= b.len())
-        .context("cut short")?;
-    *pos = end;
-    Ok(&b[colon + 1..end])
-}
-
-/// Steps over one value and returns where the strings inside it are.
-fn skip_value(b: &[u8], pos: &mut usize) -> Result<Vec<Range<usize>>> {
-    let (mut depth, mut strings) = (0usize, Vec::new());
-    loop {
-        match *b.get(*pos).context("cut short")? {
-            b'd' | b'l' => {
-                depth += 1;
-                ensure!(depth <= MAX_DEPTH, "nested too deeply");
-                *pos += 1;
-            }
-            b'e' => {
-                depth = depth.checked_sub(1).context("unexpected end")?;
-                *pos += 1;
-            }
-            b'i' => {
-                let len = b[*pos..]
-                    .iter()
-                    .take(24)
-                    .position(|c| *c == b'e')
-                    .context("bad number")?;
-                *pos += len + 1;
-            }
-            _ => {
-                let len = string(b, pos)?.len();
-                strings.push(*pos - len..*pos);
-            }
-        }
-        if depth == 0 {
-            return Ok(strings);
-        }
-    }
-}
-
-fn rebuild(info: &[u8], trackers: &[String]) -> Vec<u8> {
-    let mut out = b"d".to_vec();
-    if let Some(first) = trackers.first() {
-        out.extend(format!("8:announce{}:{first}", first.len()).bytes());
-        out.extend(b"13:announce-listl");
-        for t in trackers {
-            out.extend(format!("l{}:{t}e", t.len()).bytes());
-        }
-        out.push(b'e');
-    }
-    out.extend(b"4:info");
-    out.extend(info);
-    out.push(b'e');
-    out
-}
-
-// ---- Magnet links and trackers -------------------------------------------
-
-pub struct SafeMagnet {
-    pub link: String,
-    pub info_hash: String,
-    pub trackers: Vec<String>,
-    pub dropped_trackers: usize,
-}
-
-/// Keeps only the torrent's ID and its public trackers. Everything else in the
-/// link, such as peer addresses chosen by its author, is thrown away.
-pub fn review_magnet(link: &str) -> Result<SafeMagnet> {
-    let link = link.trim();
-    ensure!(
-        link.len() <= MAX_MAGNET_LEN,
-        "This magnet link is too long."
-    );
-    ensure!(
-        link.get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("magnet:")),
-        "Paste a link that starts with magnet:"
-    );
-    let magnet = librqbit::Magnet::parse(link).context("This magnet link is not valid.")?;
-    let id = magnet
-        .as_id20()
-        .context("This magnet link uses a torrent version Teal can't download.")?;
-    let (trackers, dropped_trackers) = safe_trackers(magnet.trackers.iter().map(String::as_str));
-    Ok(SafeMagnet {
-        link: librqbit::Magnet::from_id20(id, trackers.clone(), None).to_string(),
-        info_hash: id.as_string(),
-        trackers,
-        dropped_trackers,
-    })
-}
-
-fn safe_trackers<'a>(all: impl Iterator<Item = &'a str>) -> (Vec<String>, usize) {
-    let (mut kept, mut seen, mut dropped) = (Vec::new(), HashSet::new(), 0);
-    for tracker in all {
-        if !seen.insert(tracker) {
-            continue;
-        }
-        if kept.len() < MAX_TRACKERS && is_public_tracker(tracker) {
-            kept.push(tracker.to_owned());
-        } else {
-            dropped += 1;
-        }
-    }
-    (kept, dropped)
-}
-
-/// A torrent must not be able to make this PC send requests to itself, the
-/// router, or other devices at home.
-fn is_public_tracker(tracker: &str) -> bool {
-    let Some((scheme, rest)) = tracker.split_once("://") else {
-        return false;
-    };
-    if !["http", "https", "udp"].contains(&scheme.to_ascii_lowercase().as_str()) {
-        return false;
-    }
-    // Reading it as http also decodes disguised addresses such as 0x7f.1.
-    let Ok(url) = Url::parse(&format!("http://{rest}")) else {
-        return false;
-    };
-    match url.host() {
-        Some(Host::Ipv4(ip)) => is_public(IpAddr::V4(ip)),
-        Some(Host::Ipv6(ip)) => is_public(IpAddr::V6(ip)),
-        Some(Host::Domain(d)) => {
-            let d = d.trim_end_matches('.').to_ascii_lowercase();
-            d.contains('.')
-                && ![".localhost", ".local", ".lan", ".internal", ".home.arpa"]
-                    .iter()
-                    .any(|s| d.ends_with(s))
-        }
-        None => false,
-    }
-}
-
-fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
-            !(ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_multicast()
-                || ip == Ipv4Addr::BROADCAST
-                || a == 0
-                || (a == 100 && (64..128).contains(&b)))
-        }
-        IpAddr::V6(ip) => match ip.to_ipv4() {
-            Some(v4) if ip != Ipv6Addr::LOCALHOST => is_public(IpAddr::V4(v4)),
-            _ => {
-                let s = ip.segments()[0];
-                !(ip.is_loopback()
-                    || ip.is_multicast()
-                    || (s & 0xfe00) == 0xfc00
-                    || (s & 0xffc0) == 0xfe80)
-            }
-        },
     }
 }
 
@@ -510,8 +227,308 @@ pub fn mark_from_internet(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(feature = "engine")]
+mod torrent {
+    use super::*;
+    use anyhow::Context;
+    use std::{
+        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        ops::Range,
+    };
+    use url::{Host, Url};
+    // ---- Torrent files -------------------------------------------------------
+
+    pub fn review_torrent(bytes: &[u8], extra_trackers: &[String]) -> Result<Review> {
+        ensure!(
+            bytes.len() <= MAX_TORRENT_BYTES,
+            "This torrent file is too large."
+        );
+        let outline = scan(bytes).context("This is not a valid torrent file.")?;
+        let (trackers, dropped_trackers) = safe_trackers(
+            outline
+                .trackers
+                .iter()
+                .chain(extra_trackers)
+                .map(String::as_str),
+        );
+        let bytes = rebuild(&bytes[outline.info], &trackers);
+
+        let torrent =
+            librqbit::torrent_from_bytes(&bytes).context("This torrent file could not be read.")?;
+        let info_hash = torrent.info_hash.as_string();
+        let info = torrent
+            .info
+            .data
+            .validate()
+            .context("This torrent is not safe to add.")?;
+
+        let single = info.info().files.is_none();
+        let raw_name = info.name().map(|n| n.into_owned());
+        let folder = if single {
+            None
+        } else {
+            let folder = raw_name.clone().unwrap_or_else(|| info_hash.clone());
+            check_component(&folder)?;
+            Some(folder)
+        };
+
+        let mut files = Vec::new();
+        let mut total = 0u64;
+        for file in info.iter_file_details() {
+            ensure!(files.len() < MAX_FILES, "This torrent has too many files.");
+            ensure!(
+                !file.attrs().symlink,
+                "This torrent contains links to other files."
+            );
+            let parts = file.filename.to_vec();
+            for part in &parts {
+                check_component(part)?;
+            }
+            let path = parts.join("\\");
+            total = total
+                .checked_add(file.len)
+                .context("This torrent reports an impossible size.")?;
+            files.push(ReviewFile {
+                padding: file.attrs().padding,
+                risk: parts.last().and_then(|n| risk(n)),
+                path: clean(&path),
+                len: file.len,
+            });
+        }
+
+        check_paths(files.iter().filter(|f| !f.padding).map(|f| f.path.as_str()))?;
+
+        let name = clean(&raw_name.unwrap_or_else(|| "Unnamed torrent".into()));
+        let private = info.info().private;
+        Ok(Review {
+            info_hash,
+            name,
+            folder,
+            files,
+            total,
+            private,
+            dropped_trackers,
+            bytes,
+        })
+    }
+
+    pub(super) struct Outline {
+        info: Range<usize>,
+        trackers: Vec<String>,
+    }
+
+    /// Reads the outer layer of a torrent file. It uses no recursion, so deeply
+    /// nested input cannot overflow the stack here or in the library later.
+    pub(super) fn scan(b: &[u8]) -> Result<Outline> {
+        ensure!(b.first() == Some(&b'd'), "not a dictionary");
+        let (mut pos, mut info, mut trackers) = (1, None, Vec::new());
+        loop {
+            if *b.get(pos).context("cut short")? == b'e' {
+                ensure!(pos + 1 == b.len(), "unexpected data at the end");
+                break;
+            }
+            let key = string(b, &mut pos)?;
+            let start = pos;
+            let strings = skip_value(b, &mut pos)?;
+            match key {
+                b"info" => {
+                    ensure!(info.is_none() && b[start] == b'd', "bad info section");
+                    info = Some(start..pos);
+                }
+                b"announce" | b"announce-list" => trackers.extend(
+                    strings
+                        .into_iter()
+                        .filter_map(|r| std::str::from_utf8(&b[r]).ok())
+                        .map(str::to_owned),
+                ),
+                _ => {}
+            }
+        }
+        Ok(Outline {
+            info: info.context("no info section")?,
+            trackers,
+        })
+    }
+
+    pub(super) fn string<'a>(b: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
+        let colon = b[*pos..]
+            .iter()
+            .take(12)
+            .position(|c| *c == b':')
+            .context("bad string")?
+            + *pos;
+        let digits = &b[*pos..colon];
+        ensure!(
+            !digits.is_empty() && digits.iter().all(u8::is_ascii_digit),
+            "bad string length"
+        );
+        let len: usize = std::str::from_utf8(digits)?.parse()?;
+        let end = (colon + 1)
+            .checked_add(len)
+            .filter(|e| *e <= b.len())
+            .context("cut short")?;
+        *pos = end;
+        Ok(&b[colon + 1..end])
+    }
+
+    /// Steps over one value and returns where the strings inside it are.
+    pub(super) fn skip_value(b: &[u8], pos: &mut usize) -> Result<Vec<Range<usize>>> {
+        let (mut depth, mut strings) = (0usize, Vec::new());
+        loop {
+            match *b.get(*pos).context("cut short")? {
+                b'd' | b'l' => {
+                    depth += 1;
+                    ensure!(depth <= MAX_DEPTH, "nested too deeply");
+                    *pos += 1;
+                }
+                b'e' => {
+                    depth = depth.checked_sub(1).context("unexpected end")?;
+                    *pos += 1;
+                }
+                b'i' => {
+                    let len = b[*pos..]
+                        .iter()
+                        .take(24)
+                        .position(|c| *c == b'e')
+                        .context("bad number")?;
+                    *pos += len + 1;
+                }
+                _ => {
+                    let len = string(b, pos)?.len();
+                    strings.push(*pos - len..*pos);
+                }
+            }
+            if depth == 0 {
+                return Ok(strings);
+            }
+        }
+    }
+
+    pub(super) fn rebuild(info: &[u8], trackers: &[String]) -> Vec<u8> {
+        let mut out = b"d".to_vec();
+        if let Some(first) = trackers.first() {
+            out.extend(format!("8:announce{}:{first}", first.len()).bytes());
+            out.extend(b"13:announce-listl");
+            for t in trackers {
+                out.extend(format!("l{}:{t}e", t.len()).bytes());
+            }
+            out.push(b'e');
+        }
+        out.extend(b"4:info");
+        out.extend(info);
+        out.push(b'e');
+        out
+    }
+
+    // ---- Magnet links and trackers -------------------------------------------
+
+    pub struct SafeMagnet {
+        pub link: String,
+        pub info_hash: String,
+        pub trackers: Vec<String>,
+        pub dropped_trackers: usize,
+    }
+
+    /// Keeps only the torrent's ID and its public trackers. Everything else in the
+    /// link, such as peer addresses chosen by its author, is thrown away.
+    pub fn review_magnet(link: &str) -> Result<SafeMagnet> {
+        let link = link.trim();
+        ensure!(
+            link.len() <= MAX_MAGNET_LEN,
+            "This magnet link is too long."
+        );
+        ensure!(
+            link.get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("magnet:")),
+            "Paste a link that starts with magnet:"
+        );
+        let magnet = librqbit::Magnet::parse(link).context("This magnet link is not valid.")?;
+        let id = magnet
+            .as_id20()
+            .context("This magnet link uses a torrent version Teal can't download.")?;
+        let (trackers, dropped_trackers) =
+            safe_trackers(magnet.trackers.iter().map(String::as_str));
+        Ok(SafeMagnet {
+            link: librqbit::Magnet::from_id20(id, trackers.clone(), None).to_string(),
+            info_hash: id.as_string(),
+            trackers,
+            dropped_trackers,
+        })
+    }
+
+    pub(super) fn safe_trackers<'a>(all: impl Iterator<Item = &'a str>) -> (Vec<String>, usize) {
+        let (mut kept, mut seen, mut dropped) = (Vec::new(), HashSet::new(), 0);
+        for tracker in all {
+            if !seen.insert(tracker) {
+                continue;
+            }
+            if kept.len() < MAX_TRACKERS && is_public_tracker(tracker) {
+                kept.push(tracker.to_owned());
+            } else {
+                dropped += 1;
+            }
+        }
+        (kept, dropped)
+    }
+
+    /// A torrent must not be able to make this PC send requests to itself, the
+    /// router, or other devices at home.
+    pub(super) fn is_public_tracker(tracker: &str) -> bool {
+        let Some((scheme, rest)) = tracker.split_once("://") else {
+            return false;
+        };
+        if !["http", "https", "udp"].contains(&scheme.to_ascii_lowercase().as_str()) {
+            return false;
+        }
+        // Reading it as http also decodes disguised addresses such as 0x7f.1.
+        let Ok(url) = Url::parse(&format!("http://{rest}")) else {
+            return false;
+        };
+        match url.host() {
+            Some(Host::Ipv4(ip)) => is_public(IpAddr::V4(ip)),
+            Some(Host::Ipv6(ip)) => is_public(IpAddr::V6(ip)),
+            Some(Host::Domain(d)) => {
+                let d = d.trim_end_matches('.').to_ascii_lowercase();
+                d.contains('.')
+                    && ![".localhost", ".local", ".lan", ".internal", ".home.arpa"]
+                        .iter()
+                        .any(|s| d.ends_with(s))
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn is_public(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(ip) => {
+                let [a, b, ..] = ip.octets();
+                !(ip.is_private()
+                    || ip.is_loopback()
+                    || ip.is_link_local()
+                    || ip.is_multicast()
+                    || ip == Ipv4Addr::BROADCAST
+                    || a == 0
+                    || (a == 100 && (64..128).contains(&b)))
+            }
+            IpAddr::V6(ip) => match ip.to_ipv4() {
+                Some(v4) if ip != Ipv6Addr::LOCALHOST => is_public(IpAddr::V4(v4)),
+                _ => {
+                    let s = ip.segments()[0];
+                    !(ip.is_loopback()
+                        || ip.is_multicast()
+                        || (s & 0xfe00) == 0xfc00
+                        || (s & 0xffc0) == 0xfe80)
+                }
+            },
+        }
+    }
+}
+#[cfg(feature = "engine")]
+pub use torrent::{SafeMagnet, review_magnet, review_torrent};
+
+#[cfg(all(test, feature = "engine"))]
 mod tests {
+    use super::torrent::is_public_tracker;
     use super::*;
 
     fn s(v: &str) -> String {

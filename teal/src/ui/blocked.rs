@@ -4,8 +4,8 @@
 use super::{parts::*, theme::*};
 use crate::{
     blocks::{self, Blocks, Rule},
-    engine::Peer,
     history::now,
+    model::Peer,
 };
 use eframe::egui::{
     Align, ComboBox, Label, Layout, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2,
@@ -291,6 +291,12 @@ impl BlockedPage {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Imported lists").font(semibold(15.0)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                #[cfg(not(feature = "window"))]
+                if secondary(ui, "Import a list…", true).clicked() {
+                    // Again, too: nobody tells the page that no file was chosen.
+                    self.import = Some(blocks.choose_list(ui.ctx()));
+                }
+                #[cfg(feature = "window")]
                 if secondary(ui, "Import a list…", self.import.is_none()).clicked()
                     && let Some(file) = rfd::FileDialog::new()
                         .add_filter("Block lists", &["p2p", "txt", "gz", "dat", "list"])
@@ -316,7 +322,7 @@ impl BlockedPage {
                         Ok(text) => (true, text),
                         Err(text) => (false, text),
                     });
-                } else if self.import.is_some() {
+                } else if self.import.is_some() && cfg!(feature = "window") {
                     ui.label(dim("Importing…"));
                 }
             });

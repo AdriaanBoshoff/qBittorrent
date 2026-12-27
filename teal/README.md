@@ -34,6 +34,32 @@ automatic update, but a newer installer updates an older copy.
   Windows Settings keeps the downloads. It also keeps the settings, unless you choose otherwise.
 * `dist\Teal-<version>.zip` is the same program without an installer.
 
+It also makes `dist\Teal-Server-<version>-windows-x86_64.zip`, which the next part explains.
+
+The script first builds the interface for browsers. That needs two more tools, once:
+
+```powershell
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.131 --locked
+```
+
+## Servers without a desktop
+
+`teal-server` is Teal without a window, for Linux servers and Windows Server Core. The web panel is
+its interface, and looks the same as the window, because it is the same code. How to install it is
+in `server/readme.txt`. The Linux package is one program that needs nothing else. Make it in Linux
+or WSL, after `web/build.sh`:
+
+```sh
+sudo apt install musl-tools
+rustup target add x86_64-unknown-linux-musl
+sh package-server.sh
+```
+
+In a browser, these parts are missing: the player, opening folders, and choosing a folder from a
+list. Type the folder instead. Phones get a simple page, unless you choose otherwise while signing
+in.
+
 ## Make it yours
 
 * Colours, sizes and fonts: `src/ui/theme.rs`
@@ -41,7 +67,9 @@ automatic update, but a newer installer updates an older copy.
 * Player window: `src/ui/player.rs`
 * Installer: `installer/src/ui.rs`, with pictures from
   `cargo run -p teal-setup --example preview -- pictures`
-* Web panel: `assets/web`. To see it with sample data, run
+* Web panel: the same files as the window. `sh web/build.sh` builds them for browsers, and Teal
+  includes the result the next time you build it. The sign-in form and the simple page for phones are
+  in `assets/web`. To see it with sample data, run
   `cargo run --example web_panel -- some-empty-folder 8443`.
 * App icon: `src/ui/icon.rs`, then `cargo run --example icon`
 * Pictures of every screen, with sample data: `cargo run --example preview -- pictures`
@@ -64,7 +92,9 @@ automatic update, but a newer installer updates an older copy.
 * Tracker addresses that point to this PC or the home network are removed.
 * There is no telemetry, update check or web content.
 * The web panel is off until you turn it on, and then only this PC can open it, unless you allow
-  other devices. It uses HTTPS with its own certificate, which is renewed by itself. Passwords are
+  other devices. It uses HTTPS with its own certificate, which is renewed by itself, and sends plain
+  HTTP there. You can turn HTTPS off, but then others in your network can read what you send.
+  Windows Firewall only lets others in after you agree. Passwords are
   stored as Argon2id hashes. Five wrong ones in a row mean a wait of 15 minutes. Addresses outside
   your home network get no answer, unless you change the list. Keep it off the public internet:
   don't open its port in your router.
@@ -73,6 +103,10 @@ automatic update, but a newer installer updates an older copy.
 * Sharing can stop when a download finishes, or be off completely. "Never share" also refuses
   uploads while downloading.
 * Router port opening is off by default. If a chosen blocklist can't be read, Teal stays offline.
+
+* An admin of the web panel can do everything that you can in the window. That includes saving files
+  in every folder that Teal may write to, so only make people admin whom you trust with the computer.
+  Others can only look, and don't see folders or full tracker addresses.
 
 ## What it can't do
 
@@ -95,7 +129,13 @@ automatic update, but a newer installer updates an older copy.
 ## Test
 
 ```powershell
-cargo test --workspace
+cargo test --workspace --exclude teal-web
+```
+
+`teal-web` only works in browsers, so it is left out. The parts for servers also run on Linux:
+
+```sh
+cargo test --no-default-features --features engine --lib --test web --test download
 ```
 
 These play small films in the real sandbox, and need the VLC files. One plays a soft tone:

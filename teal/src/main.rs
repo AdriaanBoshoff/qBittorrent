@@ -8,7 +8,7 @@ use teal::{
     autostart::HIDDEN,
     blocks::Blocks,
     engine::Engine,
-    settings,
+    firewall, settings,
     ui::{App, icon, theme, tray::Tray, window},
 };
 
@@ -93,6 +93,11 @@ fn run() -> Result<()> {
 }
 
 fn main() {
+    let mut arguments = std::env::args().skip(1);
+    if arguments.next().as_deref() == Some(firewall::ALLOW) {
+        let done = firewall::allow(&arguments.next().unwrap_or_default());
+        std::process::exit(done.is_err().into());
+    }
     window::check_graphics_if_asked();
     if let Err(e) = run() {
         rfd::MessageDialog::new()

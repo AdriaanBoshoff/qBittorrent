@@ -1,6 +1,8 @@
 //! Country, provider and VPN details for peer addresses. The data is downloaded
 //! once and searched on this PC, so no website learns who the peers are.
 
+use crate::history::civil;
+pub use crate::model::{Details, GeoState, Network};
 use crate::safety;
 use anyhow::{Context, Result, bail, ensure};
 use maxminddb::Reader;
@@ -26,29 +28,6 @@ const MAX_UNPACKED: u64 = 150_000_000;
 /// The country data is published once a month.
 const MAX_AGE: Duration = Duration::from_secs(32 * 86_400);
 const RECHECK: Duration = Duration::from_secs(6 * 3600);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Network {
-    Vpn,
-    Datacenter,
-    Local,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Details {
-    pub country: String,
-    pub provider: String,
-    pub network: Option<Network>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum GeoState {
-    #[default]
-    Off,
-    Loading,
-    Ready,
-    Failed(String),
-}
 
 #[derive(Deserialize)]
 struct CountryRecord {
@@ -289,21 +268,6 @@ async fn keep_current(folder: PathBuf, shared: Arc<Mutex<Shared>>) {
 }
 
 /// The year and month, in UTC. `months_ago` counts back.
-/// Year, month and day of a day number since 1970, with Howard Hinnant's algorithm.
-pub fn civil(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (
-        yoe + era * 400 + i64::from(m <= 2),
-        m,
-        doy - (153 * mp + 2) / 5 + 1,
-    )
-}
-
 fn month(now: SystemTime, months_ago: i64) -> String {
     let days = now
         .duration_since(SystemTime::UNIX_EPOCH)

@@ -2,47 +2,56 @@
 
 pub mod add;
 pub mod blocked;
+#[cfg(feature = "window")]
+mod desktop;
 mod files;
+#[cfg(feature = "window")]
 pub mod icon;
 pub mod parts;
 pub mod peer_files;
 pub mod peers;
+#[cfg(feature = "window")]
 pub mod player;
 pub mod settings;
 pub mod theme;
 mod trackers;
+#[cfg(feature = "window")]
 pub mod tray;
 mod tree;
+#[cfg(feature = "window")]
 mod video;
 mod web;
+#[cfg(feature = "window")]
 pub mod window;
 
 use crate::{
     activity::activity,
     blocks::Blocks,
-    engine::{Command, Engine, Event, Health, Snapshot, Status, Torrent, Usage},
+    engine::Engine,
     history::{POINTS, Period},
+    model::{Command, Event, Health, Priority, Ratio, Snapshot, Status, Temp, Torrent, Usage},
     safety,
-    settings::{Settings, Sharing, save, take_quit, take_request},
-    storage::{Priority, Ratio, Temp},
+    settings::{Settings, Sharing, save},
+    web::Host,
 };
 use add::{Action, AddDialog, Draft};
 use blocked::BanDialog;
 use eframe::egui::{
     self, Align, Align2, Button, CentralPanel, Color32, Context, DragValue, FontId, Frame, Id, Key,
     Label, Layout, Margin, Modal, Panel, Rect, RichText, Role, ScrollArea, Sense, Shape, Stroke,
-    Ui, ViewportCommand, WidgetInfo, pos2, vec2,
+    Ui, WidgetInfo, pos2, vec2,
 };
 use parts::*;
 use peer_files::PeerFiles;
-use player::{Playback, Volume};
+#[cfg(feature = "window")]
+use player::Volume;
 pub use settings::{Page, SettingsDialog};
-use std::{
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-};
+use std::{path::PathBuf, sync::Arc};
 use theme::*;
-use tray::{Tray, TrayAction};
+#[cfg(feature = "window")]
+use tray::Tray;
+#[cfg(all(windows, feature = "window"))]
+pub use web::FirewallDialog;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
@@ -113,6 +122,14 @@ pub enum Dialog {
     Settings(Box<SettingsDialog>),
     Ban(Box<BanDialog>),
     PeerFiles(Box<PeerFiles>),
+    #[cfg(all(windows, feature = "window"))]
+    Firewall(Box<FirewallDialog>),
+    /// A folder that is typed, because a browser can't show those of another computer.
+    #[cfg(not(feature = "window"))]
+    Temp {
+        id: String,
+        folder: String,
+    },
     /// Another name for a file or folder of a torrent.
     Rename {
         id: String,
@@ -126,6 +143,9 @@ pub enum Dialog {
 pub struct App {
     engine: Option<Engine>,
     pub blocks: Arc<Blocks>,
+    /// Where Teal runs. In a browser that is another computer.
+    pub host: Host,
+    settings_seen: u64,
     blocks_seen: u64,
     settings_file: PathBuf,
     settings: Settings,
@@ -144,20 +164,28 @@ pub struct App {
     watching: Option<String>,
     watching_peer: Option<std::net::SocketAddr>,
     pub dialog: Option<Dialog>,
+    #[cfg(feature = "window")]
     pub playback: Option<player::Shared>,
+    #[cfg(feature = "window")]
     volume: Volume,
+    #[cfg(feature = "window")]
     /// How the window stores colours, for drawing films.
     target_format: Option<eframe::wgpu::TextureFormat>,
     /// Kept while a torrent is being added, to return to it if that fails.
     adding: Option<Box<Draft>>,
     notice: Option<String>,
+    #[cfg(feature = "window")]
     pub tray: Option<Tray>,
     hidden: bool,
+    #[cfg(feature = "window")]
     /// The window is outside the screen since a hidden start.
     outside: bool,
+    #[cfg(feature = "window")]
     /// Set until the window has been drawn.
     pub drawing: Option<window::Drawing>,
+    #[cfg(feature = "window")]
     drawn: u32,
+    #[cfg(feature = "window")]
     quitting: bool,
 }
 
@@ -169,6 +197,11 @@ impl App {
                 .map(|e| e.blocks.clone())
                 .unwrap_or_default(),
             blocks_seen: 0,
+            host: engine.as_ref().map(Engine::host).unwrap_or(Host {
+                windows: true,
+                ..Default::default()
+            }),
+            settings_seen: 0,
             engine,
             settings_file,
             settings,
@@ -185,17 +218,40 @@ impl App {
             watching: None,
             watching_peer: None,
             dialog: None,
+            #[cfg(feature = "window")]
             playback: None,
+            #[cfg(feature = "window")]
             volume: Volume::default(),
+            #[cfg(feature = "window")]
             target_format: None,
             adding: None,
             notice: None,
+            #[cfg(feature = "window")]
             tray: None,
             hidden: false,
+            #[cfg(feature = "window")]
             outside: false,
+            #[cfg(feature = "window")]
             quitting: false,
+            #[cfg(feature = "window")]
             drawing: None,
+            #[cfg(feature = "window")]
             drawn: 0,
+        }
+    }
+
+    /// False for somebody who may only look, in a browser.
+    fn can_change(&self) -> bool {
+        #[cfg(feature = "window")]
+        return true;
+        #[cfg(not(feature = "window"))]
+        return self.engine.as_ref().is_none_or(|e| e.user().1);
+    }
+
+    #[cfg(not(feature = "window"))]
+    fn choose_file(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.choose_file();
         }
     }
 
@@ -222,36 +278,25 @@ impl App {
     }
 
     pub fn open_settings(&mut self, page: Page) {
-        let mut dialog = SettingsDialog::new(&self.settings, self.blocks.clone());
+        let mut dialog =
+            SettingsDialog::new(&self.settings, self.blocks.clone(), self.host.clone());
         dialog.page = page;
         self.dialog = Some(Dialog::Settings(Box::new(dialog)));
-    }
-
-    /// Teal starts in the tray, together with Windows.
-    pub fn start_hidden(&mut self) {
-        self.hidden = true;
-        self.outside = true;
-        if let Some(mut drawing) = self.drawing.take() {
-            drawing.works();
-        }
-    }
-
-    fn choose_file(&mut self) {
-        if let Some(file) = rfd::FileDialog::new()
-            .add_filter("Torrent files", &["torrent"])
-            .pick_file()
-        {
-            self.open(&file.to_string_lossy());
-        }
     }
 
     fn handle_events(&mut self) {
         let Some(engine) = &self.engine else { return };
         let events: Vec<Event> = engine.events.try_iter().collect();
+        #[cfg(not(feature = "window"))]
+        engine.show(self.selected.clone());
         self.snapshot = engine.snapshot();
         for event in events {
             let waiting = matches!(self.dialog, Some(Dialog::Add(AddDialog::Busy(_))));
             match event {
+                Event::Checking(bytes) => {
+                    self.dialog = Some(Dialog::Add(AddDialog::Busy("Checking the torrent…")));
+                    self.send(Command::ReviewBytes(bytes));
+                }
                 // A result that arrives after Cancel is ignored.
                 Event::Reviewed(result) if waiting && self.adding.is_none() => {
                     self.dialog = Some(Dialog::Add(match result {
@@ -281,112 +326,20 @@ impl App {
         }
     }
 
-    /// Plays one file in the player's window. An open window is used again.
-    pub fn play(&mut self, ctx: &Context, t: &Torrent, file: usize) {
-        let old = self.close_player();
-        let link = self.engine.as_ref().map(|e| e.link.clone());
-        let mut playback = Playback::new(t, file, self.volume.clone(), link, self.target_format);
-        playback.full_screen = old;
-        playback.start(ctx, std::time::Duration::ZERO);
-        self.playback = Some(Arc::new(Mutex::new(playback)));
-        ctx.send_viewport_cmd_to(player::window_id(), ViewportCommand::Focus);
-    }
-
-    /// Returns whether it was in full screen.
-    fn close_player(&mut self) -> bool {
-        let Some(playback) = self.playback.take() else {
-            return false;
-        };
-        let mut playback = playback.lock().unwrap();
-        self.volume = playback.volume.clone();
-        playback.stop();
-        playback.full_screen
-    }
-
-    /// Keeps the player up to date with its torrent.
-    fn check_player(&mut self, ctx: &Context) {
-        let Some(playback) = &self.playback else {
-            return;
-        };
-        let mut p = playback.lock().unwrap();
-        let t = self.snapshot.torrents.iter().find(|t| t.id == p.torrent);
-        p.paused = t.is_some_and(|t| t.status == Status::Paused);
-        let selected = t.is_some_and(|t| t.files.get(p.file).is_some_and(|f| f.wanted));
-        let closed = p.closed;
-        drop(p);
-        if closed || !selected {
-            self.close_player();
-            ctx.send_viewport_cmd_to(player::window_id(), ViewportCommand::Visible(false));
-        }
-        if !closed && !selected {
-            self.notice = Some("The player closed, because its file is no longer selected.".into());
-        }
-    }
-
-    pub fn show_window(&mut self, ctx: &Context) {
-        self.hidden = false;
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        if std::mem::take(&mut self.outside) {
-            ctx.send_viewport_cmd(
-                ViewportCommand::center_on_screen(ctx)
-                    .unwrap_or(ViewportCommand::OuterPosition(pos2(80.0, 60.0))),
-            );
-        }
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(ViewportCommand::Focus);
-    }
-
-    fn quit(&mut self, ctx: &Context) {
-        self.quitting = true;
-        ctx.send_viewport_cmd(ViewportCommand::Close);
-    }
-
-    /// Closing, the tray icon, and requests from a second start of Teal.
-    fn window_events(&mut self, ctx: &Context) {
-        let actions: Vec<_> = self
-            .tray
-            .iter()
-            .flat_map(|t| t.actions.try_iter())
-            .collect();
-        for action in actions {
-            match action {
-                TrayAction::Open => self.show_window(ctx),
-                TrayAction::Quit => self.quit(ctx),
+    /// Tells the engine what is on the screen.
+    fn keep_up(&mut self) {
+        if let Some(engine) = &self.engine {
+            // Somebody else may have changed them.
+            if let Some(new) = engine.new_settings(&mut self.settings_seen) {
+                self.settings = new;
             }
-        }
-        if take_quit(&self.settings_file) {
-            self.quit(ctx);
-        }
-        if let Some(what) = take_request(&self.settings_file) {
-            self.show_window(ctx);
-            if !what.is_empty() && self.dialog.is_none() {
-                self.open(&what);
-            }
-        }
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.quitting
-            && self.settings.close_to_tray
-            && self.tray.is_some()
-        {
-            self.hidden = true;
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        }
-        if let Some(tray) = &mut self.tray {
-            let sum = |f: fn(&Torrent) -> u64| speed(self.snapshot.torrents.iter().map(f).sum());
-            let text = [("down", sum(|t| t.down)), ("up", sum(|t| t.up))]
-                .into_iter()
-                .filter(|(_, s)| !s.is_empty())
-                .fold("Teal".to_owned(), |all, (name, s)| {
-                    format!("{all}\n{s} {name}")
-                });
-            tray.set_text(text);
+            self.host = engine.host();
         }
         // A repaired block list lets Teal go online again.
         let version = self.blocks.version();
         if self.blocks_seen != version {
             self.blocks_seen = version;
-            if matches!(self.snapshot.health, Health::Failed(_)) {
+            if cfg!(feature = "window") && matches!(self.snapshot.health, Health::Failed(_)) {
                 self.send(Command::Apply(Box::new(self.settings.clone())));
             }
         }
@@ -520,9 +473,19 @@ impl App {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.scope(|ui| {
                 ui.set_width(ui.available_width());
-                if secondary(ui, "Settings", true).clicked() {
-                    self.open_settings(Page::General);
-                }
+                ui.horizontal(|ui| {
+                    if secondary(ui, "Settings", self.can_change()).clicked() {
+                        self.open_settings(Page::General);
+                    }
+                    #[cfg(not(feature = "window"))]
+                    if let Some(engine) = &self.engine
+                        && secondary(ui, "Sign out", true)
+                            .on_hover_text(format!("Signed in as {}", engine.user().0))
+                            .clicked()
+                    {
+                        engine.sign_out();
+                    }
+                });
             });
             ui.add_space(8.0);
             let s = &self.settings;
@@ -587,7 +550,7 @@ impl App {
 
     fn toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            if primary(ui, "Add torrent", true).clicked() {
+            if primary(ui, "Add torrent", self.can_change()).clicked() {
                 self.dialog = Some(Dialog::Add(AddDialog::ask()));
             }
             let selected = self.selected();
@@ -595,14 +558,14 @@ impl App {
             if secondary(
                 ui,
                 if pause { "Pause" } else { "Resume" },
-                selected.is_some(),
+                selected.is_some() && self.can_change(),
             )
             .clicked()
                 && let Some(t) = &selected
             {
                 self.toggle(t);
             }
-            if secondary(ui, "Remove", selected.is_some()).clicked()
+            if secondary(ui, "Remove", selected.is_some() && self.can_change()).clicked()
                 && let Some(t) = &selected
             {
                 self.ask_remove(t);
@@ -653,8 +616,12 @@ impl App {
                     if response.clicked() || response.secondary_clicked() {
                         self.selected = Some(t.id.clone());
                     }
+                    #[cfg(feature = "window")]
                     if response.double_clicked() {
                         self.open_folder(&t.folder);
+                    }
+                    if !self.can_change() {
+                        continue;
                     }
                     response.context_menu(|ui| {
                         if ui
@@ -664,6 +631,8 @@ impl App {
                             self.toggle(t);
                             ui.close();
                         }
+                        #[cfg(feature = "window")]
+                        #[cfg(feature = "window")]
                         if let Some(file) = player::main_file(t)
                             && ui.button("Play").clicked()
                         {
@@ -671,6 +640,7 @@ impl App {
                             self.play(&ctx, t, file);
                             ui.close();
                         }
+                        #[cfg(feature = "window")]
                         if ui.button("Open folder").clicked() {
                             self.open_folder(&t.folder);
                             ui.close();
@@ -795,7 +765,7 @@ impl App {
         }
     }
 
-    fn temp_menu(&self, ui: &mut Ui, t: &Torrent) {
+    fn temp_menu(&mut self, ui: &mut Ui, t: &Torrent) {
         let global = match &self.settings.temp_dir {
             Some(folder) => format!("As in the settings: {}", folder.display()),
             None => "As in the settings: none".into(),
@@ -811,7 +781,17 @@ impl App {
             let _ = radio(ui, true, &folder.display().to_string());
         }
         if ui.button("Choose a folder…").clicked() {
-            choice = rfd::FileDialog::new().pick_folder().map(Temp::At);
+            #[cfg(feature = "window")]
+            {
+                choice = rfd::FileDialog::new().pick_folder().map(Temp::At);
+            }
+            #[cfg(not(feature = "window"))]
+            {
+                self.dialog = Some(Dialog::Temp {
+                    id: t.id.clone(),
+                    folder: String::new(),
+                });
+            }
             ui.close();
         }
         if let Some(choice) = choice {
@@ -837,6 +817,7 @@ impl App {
             self.selected = Some(list[next].id.clone());
         }
         if ui.input(|i| i.key_pressed(Key::Delete))
+            && self.can_change()
             && let Some(t) = self.selected()
         {
             self.ask_remove(&t);
@@ -852,7 +833,7 @@ impl App {
             Health::Failed(why) => {
                 ui.label(RichText::new("Teal is offline").font(semibold(18.0)));
                 ui.colored_label(DANGER, why);
-                if secondary(ui, "Open settings", true).clicked() {
+                if self.can_change() && secondary(ui, "Open settings", true).clicked() {
                     self.open_settings(Page::General);
                 }
             }
@@ -871,9 +852,11 @@ impl App {
         ui.set_min_height(ui.available_height());
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                #[cfg(feature = "window")]
                 if secondary(ui, "Open folder", true).clicked() {
                     self.open_folder(&t.folder);
                 }
+                #[cfg(feature = "window")]
                 if let Some(file) = player::main_file(t)
                     && primary(ui, "Play", true).clicked()
                 {
@@ -909,10 +892,13 @@ impl App {
                             name,
                         });
                     }
+                    #[cfg(feature = "window")]
                     Some(files::Action::Play(file)) => {
                         let ctx = ui.ctx().clone();
                         self.play(&ctx, t, file);
                     }
+                    #[cfg(not(feature = "window"))]
+                    Some(files::Action::Play(_)) => {}
                     None => {}
                 }
                 return;
@@ -959,32 +945,18 @@ impl App {
             });
         }
     }
-    /// Opens only the folder, never a downloaded file.
-    fn open_folder(&mut self, folder: &Path) {
-        #[cfg(windows)]
+    // ---- Dialogs ----
+
+    /// The settings are used after the question about the firewall.
+    fn waits_for_firewall(&self, dialog: &Dialog) -> bool {
+        #[cfg(all(windows, feature = "window"))]
+        return matches!(dialog, Dialog::Firewall(_));
+        #[cfg(not(all(windows, feature = "window")))]
         {
-            use std::os::windows::process::CommandExt;
-            let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-            let mut path = std::ffi::OsString::from("\"");
-            path.push(folder);
-            path.push("\"");
-            let opened = folder.is_absolute()
-                && folder.is_dir()
-                && std::process::Command::new(Path::new(&windows).join("explorer.exe"))
-                    .raw_arg(path)
-                    .spawn()
-                    .is_ok();
-            if !opened {
-                self.notice = Some(format!("Could not open {}", folder.display()));
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            self.notice = Some(format!("Files are in {}", folder.display()));
+            let _ = dialog;
+            false
         }
     }
-
-    // ---- Dialogs ----
 
     fn dialogs(&mut self, ctx: &Context) {
         let Some(mut dialog) = self.dialog.take() else {
@@ -1097,17 +1069,51 @@ impl App {
             }
             Dialog::PeerFiles(files) => keep = files.show(ui, &self.snapshot),
             Dialog::Ban(ban) => keep = ban.show(ui, &self.blocks),
+            #[cfg(all(windows, feature = "window"))]
+            Dialog::Firewall(ask) => keep = ask.show(ui),
+            #[cfg(not(feature = "window"))]
+            Dialog::Temp { id, folder } => {
+                ui.set_width(460.0);
+                ui.heading("Temporary folder");
+                ui.label(dim("A folder on the computer that Teal runs on."));
+                field(
+                    ui,
+                    folder,
+                    crate::model::EXAMPLE_FOLDER,
+                    ui.available_width() - 24.0,
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let path = PathBuf::from(folder.trim());
+                    if primary(ui, "Use this folder", crate::model::full_path(&path)).clicked() {
+                        self.send(Command::SetTemp(id.clone(), Temp::At(path)));
+                        keep = false;
+                    }
+                    if secondary(ui, "Cancel", true).clicked() {
+                        keep = false;
+                    }
+                });
+            }
             Dialog::Settings(dialog) => {
                 if let Some(engine) = &self.engine {
-                    dialog.web_status = engine.web.status();
+                    dialog.web_status = engine.status();
                 }
                 match dialog.show(ui, &self.settings_file) {
                     settings::Outcome::Open => {}
                     settings::Outcome::Close => keep = false,
                     settings::Outcome::Saved(new) => {
+                        #[cfg(all(windows, feature = "window"))]
+                        let ask = FirewallDialog::new(&new.web, &self.settings.web);
                         self.settings = *new;
-                        self.send(Command::Apply(Box::new(self.settings.clone())));
                         keep = false;
+                        #[cfg(not(all(windows, feature = "window")))]
+                        self.send(Command::Apply(Box::new(self.settings.clone())));
+                        #[cfg(all(windows, feature = "window"))]
+                        match ask {
+                            // Teal listens after the answer. Otherwise Windows asks too.
+                            Some(ask) => self.dialog = Some(Dialog::Firewall(Box::new(ask))),
+                            None => self.send(Command::Apply(Box::new(self.settings.clone()))),
+                        }
                     }
                 }
             }
@@ -1117,6 +1123,8 @@ impl App {
         }
         if keep {
             self.dialog = Some(dialog);
+        } else if self.waits_for_firewall(&dialog) {
+            self.send(Command::Apply(Box::new(self.settings.clone())));
         } else if self.dialog.is_none() && matches!(dialog, Dialog::Add(_)) {
             self.send(Command::CancelReview);
         }
@@ -1318,37 +1326,33 @@ fn graph(ui: &mut Ui, t: &Torrent, period: &mut Period) {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.handle_events();
+        #[cfg(feature = "window")]
         self.window_events(ctx);
+        self.keep_up();
+        #[cfg(feature = "window")]
         self.check_player(ctx);
         // Also looks for requests while the engine is offline.
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
 
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.dialog.is_none() {
-            let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
-            if let Some(file) = dropped {
-                self.open(&file.to_string_lossy());
+        if self.dialog.is_none() && self.can_change() {
+            let dropped = ctx.input(|i| i.raw.dropped_files.first().cloned());
+            #[cfg(feature = "window")]
+            if let Some(file) = &dropped {
+                self.open(&file.path().to_string_lossy());
+            }
+            #[cfg(not(feature = "window"))]
+            if let (Some(file), Some(engine)) = (dropped, &self.engine) {
+                engine.take_file(file);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::O)) {
                 self.dialog = Some(Dialog::Add(AddDialog::ask()));
             }
         }
-        // The first pictures are on the screen by now.
-        self.drawn = self.drawn.saturating_add(1);
-        if self.drawn == 2 && self.hidden {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
-        }
-        if self.drawn == 5
-            && let Some(mut drawing) = self.drawing.take()
-        {
-            drawing.works();
-        }
-        self.target_format = frame.wgpu_render_state().map(|s| s.target_format);
-        if let Some(playback) = &self.playback {
-            player::window(&ctx, playback);
-        }
+        #[cfg(feature = "window")]
+        self.draw_window(&ctx, _frame);
         let panel = |fill, margin| Frame::new().fill(fill).inner_margin(margin);
         Panel::bottom("status")
             .exact_size(32.0)
@@ -1401,6 +1405,7 @@ impl eframe::App for App {
         self.dialogs(&ctx);
     }
 
+    #[cfg(feature = "window")]
     fn on_exit(&mut self) {
         self.close_player();
         if let Some(engine) = &mut self.engine {

@@ -22,7 +22,7 @@ use teal::{
     settings::Settings,
     storage::Priority,
     ui::{
-        App, Dialog, Page, Tab,
+        App, Dialog, FirewallDialog, Page, Tab,
         add::{AddDialog, Draft},
         blocked::BanDialog,
         peer_files::PeerFiles,
@@ -122,7 +122,7 @@ fn blocks(out: &std::path::Path) -> Arc<Blocks> {
 }
 
 fn trackers() -> Vec<Tracker> {
-    let now = std::time::Instant::now();
+    let now = teal::history::now();
     let row = |name: &str, state, numbers: Option<(u32, u32, u32)>, next| Tracker {
         name: name.into(),
         address: name.into(),
@@ -132,7 +132,7 @@ fn trackers() -> Vec<Tracker> {
         seeders: numbers.map(|n| n.1),
         leechers: numbers.map(|n| n.2),
         last: Some(now),
-        next: Some(now + std::time::Duration::from_secs(next)),
+        next: Some(now + next),
     };
     let failed = TrackerState::Failed("the server answered with error 503".into());
     vec![
@@ -226,6 +226,8 @@ fn peers() -> Vec<Peer> {
 fn sample() -> Snapshot {
     use Status::*;
     Snapshot {
+        problems: Default::default(),
+        views: Default::default(),
         health: Health::Running,
         session: Usage {
             down: 7_400_000_000,
@@ -238,7 +240,7 @@ fn sample() -> Snapshot {
         geo: GeoState::Ready,
         search: Some(312),
         watched: Some("ubuntu-26.04-desktop-amd64.iso".into()),
-        peers: peers(),
+        peers: Arc::new(peers()),
         me: Me {
             program: "rqbit".into(),
             progress: 0.64,
@@ -423,7 +425,7 @@ struct Preview {
     out: PathBuf,
 }
 
-const SCENES: [&str; 25] = [
+const SCENES: [&str; 26] = [
     "player",
     "player_waiting",
     "player_music",
@@ -437,6 +439,7 @@ const SCENES: [&str; 25] = [
     "settings_privacy",
     "settings_blocked",
     "settings_web",
+    "firewall",
     "add",
     "choose",
     "rename",
@@ -477,14 +480,19 @@ impl Preview {
             }
             "peers_no_details" => {
                 app.snapshot.geo = GeoState::Off;
-                app.snapshot.peers.iter_mut().for_each(|p| p.details = None);
+                Arc::make_mut(&mut app.snapshot.peers)
+                    .iter_mut()
+                    .for_each(|p| p.details = None);
+            }
+            "firewall" => {
+                app.dialog = Some(Dialog::Firewall(Box::new(FirewallDialog::sample())));
             }
             "settings_web" => {
                 app.open_settings(Page::Web);
                 if let Some(Dialog::Settings(dialog)) = &mut app.dialog {
                     dialog.web_status = teal::web::Status::Running {
                         port: 8443,
-                        fingerprint: vec!["7A"; 32].join(":"),
+                        fingerprint: Some(vec!["7A"; 32].join(":")),
                     };
                 }
             }

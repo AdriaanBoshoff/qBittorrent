@@ -1,16 +1,18 @@
 //! Runs the BitTorrent library on its own threads. The interface sends it
 //! commands and reads a snapshot of the torrents.
 
+pub use crate::model::*;
 use crate::{
     adapters,
     blocks::Blocks,
-    geo::{Details, Geo, GeoState},
+    geo::Geo,
     history::{self, History},
     moving::{self, Progress},
     safety::{self, Review, SafeMagnet},
+    server,
     settings::{self, Settings, Sharing},
-    storage::{Layout, Layouts, Priority, Ratio, SafeStorageFactory, Temp},
-    stream, web,
+    storage::{Layouts, SafeStorageFactory},
+    stream,
 };
 use anyhow::{Context, Result, bail, ensure};
 use librqbit::{
@@ -19,7 +21,6 @@ use librqbit::{
     TorrentStatsState, api::TorrentIdOrHash, limits::LimitsConfig, storage::StorageFactoryExt,
     tracker_comms,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     net::{Ipv6Addr, SocketAddr},
@@ -29,192 +30,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{
-        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-        oneshot,
-    },
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     task::JoinHandle,
 };
-pub use tracker_comms::TrackerState;
 
 const MAGNET_TIMEOUT: Duration = Duration::from_secs(180);
-
-pub struct NewTorrent {
-    pub review: Review,
-    pub download_dir: PathBuf,
-    /// The torrent's own folder, if it has one.
-    pub folder: Option<String>,
-    pub paths: Vec<String>,
-    pub wanted: Vec<usize>,
-    /// Continue from files that already exist instead of refusing.
-    pub reuse_files: bool,
-}
-
-pub enum Command {
-    ReviewFile(PathBuf),
-    ReviewMagnet(String),
-    CancelReview,
-    Add(Box<NewTorrent>),
-    /// The same for the web panel, which gets its own answer.
-    ReviewFor(String, oneshot::Sender<Result<Review, String>>),
-    AddFor(Box<NewTorrent>, oneshot::Sender<Result<String, String>>),
-    Pause(String),
-    Resume(String),
-    Remove {
-        id: String,
-        delete_files: bool,
-    },
-    /// Starts or stops downloading some files of a torrent.
-    Select {
-        id: String,
-        files: Vec<usize>,
-        on: bool,
-    },
-    /// Reads one file for the player.
-    Read {
-        id: String,
-        file: usize,
-        requests: stream::Requests,
-    },
-    SetRatio(String, Ratio),
-    /// Where the torrent is while it is unfinished.
-    SetTemp(String, Temp),
-    SetPriority(String, Priority),
-    SetFilePriority {
-        id: String,
-        files: Vec<usize>,
-        priority: Priority,
-    },
-    /// Gives a file or folder another name, see `moving::with_name`.
-    Rename {
-        id: String,
-        files: Vec<usize>,
-        part: Option<usize>,
-        name: String,
-    },
-    /// Asks the trackers of a torrent for peers again.
-    Reannounce(String),
-    /// Checks all files of a torrent again.
-    Recheck(String),
-    /// Lists the peers of one torrent in the snapshot, or of none.
-    Watch(Option<String>),
-    /// Says in the snapshot what one of these peers has of each file.
-    WatchPeer(Option<SocketAddr>),
-    Apply(Box<Settings>),
-    Stop,
-}
-
-pub enum Event {
-    Reviewed(Result<Review, String>),
-    Added(Result<String, String>),
-    Problem(String),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Status {
-    Checking,
-    Downloading,
-    Seeding,
-    Paused,
-    /// Waits until fewer torrents are downloading.
-    Queued,
-    Finished,
-    Error,
-}
-
-#[derive(Clone, Debug)]
-pub struct FileRow {
-    pub path: String,
-    pub len: u64,
-    pub wanted: bool,
-    pub priority: Priority,
-    /// Filler between files. It is never saved or shown.
-    pub padding: bool,
-}
-
-/// Files on their way to another drive.
-#[derive(Clone, Debug)]
-pub struct Moving {
-    pub to: PathBuf,
-    pub done: u64,
-    pub total: u64,
-}
-
-#[derive(Clone, Debug)]
-pub struct Torrent {
-    pub id: String,
-    pub name: String,
-    pub status: Status,
-    pub error: Option<String>,
-    pub size: u64,
-    pub have: u64,
-    pub down: u64,
-    pub up: u64,
-    pub uploaded: u64,
-    pub ratio_rule: Ratio,
-    /// Sharing ends at this ratio.
-    pub ratio_limit: Option<f32>,
-    pub peers: usize,
-    /// How many of the peers have the whole torrent.
-    pub seeders: usize,
-    /// Everyone that was found since the start, also when they never answered.
-    pub found: usize,
-    pub connecting: usize,
-    pub trackers: Vec<Tracker>,
-    pub private: bool,
-    /// Where the files are now.
-    pub folder: PathBuf,
-    /// Where they go when the torrent is complete, if that is not `folder`.
-    pub later: Option<PathBuf>,
-    /// The name of the torrent's own folder.
-    pub own_folder: Option<String>,
-    pub temp_choice: Temp,
-    pub priority: Priority,
-    /// It was complete before, so the temporary folder is not used any more.
-    pub settled: bool,
-    pub moving: Option<Moving>,
-    pub files: Arc<Vec<FileRow>>,
-    pub file_have: Vec<u64>,
-    pub history: Arc<History>,
-}
-
-impl Torrent {
-    pub fn progress(&self) -> f32 {
-        if self.size == 0 {
-            1.0
-        } else {
-            (self.have as f64 / self.size as f64) as f32
-        }
-    }
-
-    pub fn seconds_left(&self) -> Option<u64> {
-        (self.status == Status::Downloading && self.down > 0)
-            .then(|| self.size.saturating_sub(self.have) / self.down)
-    }
-
-    pub fn ratio(&self) -> f64 {
-        if self.size == 0 {
-            0.0
-        } else {
-            self.uploaded as f64 / self.size as f64
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Tracker {
-    /// Without the part that can hold a personal key.
-    pub name: String,
-    pub address: String,
-    /// The name leaves out a part of the address.
-    pub secret: bool,
-    pub state: TrackerState,
-    pub peers: Option<u32>,
-    pub seeders: Option<u32>,
-    pub leechers: Option<u32>,
-    pub last: Option<Instant>,
-    pub next: Option<Instant>,
-}
 
 fn tracker(t: tracker_comms::TrackerStatus) -> Tracker {
     let known = matches!(t.url.path(), "" | "/" | "/announce" | "/announce.php");
@@ -228,89 +48,23 @@ fn tracker(t: tracker_comms::TrackerStatus) -> Tracker {
         secret,
         state: match t.state {
             // The tracker chooses this text.
-            TrackerState::Failed(why) => {
+            tracker_comms::TrackerState::Failed(why) => {
                 TrackerState::Failed(safety::clean(&why).chars().take(200).collect())
             }
-            other => other,
+            tracker_comms::TrackerState::Waiting => TrackerState::Waiting,
+            tracker_comms::TrackerState::Asking => TrackerState::Asking,
+            tracker_comms::TrackerState::Working => TrackerState::Working,
         },
         peers: t.peers,
         seeders: t.seeders,
         leechers: t.leechers,
-        last: t.last,
-        next: t.next,
+        last: t
+            .last
+            .map(|t| history::now().saturating_sub(t.elapsed().as_secs())),
+        next: t
+            .next
+            .map(|t| history::now() + t.saturating_duration_since(Instant::now()).as_secs()),
     }
-}
-
-/// Someone this PC is connected to for a torrent.
-#[derive(Clone, Debug)]
-pub struct Peer {
-    pub address: SocketAddr,
-    /// Has the whole torrent. Others are still downloading it.
-    pub seeding: bool,
-    pub progress: f32,
-    pub client: String,
-    pub down: u64,
-    pub up: u64,
-    pub received: u64,
-    pub sent: u64,
-    /// `None` while there is no IP data.
-    pub details: Option<Details>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum Health {
-    #[default]
-    Starting,
-    Running,
-    Failed(String),
-}
-
-/// Bytes received from and sent to other people.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Usage {
-    pub down: u64,
-    pub up: u64,
-}
-
-impl std::ops::Add for Usage {
-    type Output = Self;
-
-    fn add(self, other: Self) -> Self {
-        Self {
-            down: self.down.saturating_add(other.down),
-            up: self.up.saturating_add(other.up),
-        }
-    }
-}
-
-/// This PC, as the peers of the watched torrent see it.
-#[derive(Clone, Debug, Default)]
-pub struct Me {
-    /// Empty when Teal doesn't tell.
-    pub program: String,
-    /// The part of the torrent that peers know about.
-    pub progress: f32,
-    /// From the address that peers report. None until enough of them did.
-    pub details: Option<Details>,
-}
-
-#[derive(Clone, Default)]
-pub struct Snapshot {
-    /// Since Teal was started.
-    pub session: Usage,
-    pub all_time: Usage,
-    pub health: Health,
-    pub torrents: Vec<Torrent>,
-    /// The torrent that `peers` belongs to.
-    pub watched: Option<String>,
-    pub peers: Vec<Peer>,
-    pub me: Me,
-    /// How many bytes of each file the watched peer has.
-    pub peer_files: Option<(SocketAddr, Vec<u64>)>,
-    pub geo: GeoState,
-    /// How many computers the public peer search knows. `None` when it is off.
-    pub search: Option<usize>,
 }
 
 /// Sends commands to the engine, also from another window.
@@ -338,7 +92,7 @@ pub struct Engine {
     pub link: Link,
     pub events: mpsc::Receiver<Event>,
     pub blocks: Arc<Blocks>,
-    pub web: Arc<web::Server>,
+    pub web: Arc<server::Server>,
     snapshot: Arc<Mutex<Snapshot>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -356,7 +110,13 @@ impl Engine {
         let (events_tx, events) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let link = Link(commands);
-        let web = web::Server::new(&data_dir, &settings, link.clone(), snapshot.clone());
+        let web = server::Server::new(
+            &data_dir,
+            &settings,
+            link.clone(),
+            snapshot.clone(),
+            blocks.clone(),
+        );
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(4)
@@ -381,6 +141,19 @@ impl Engine {
             snapshot,
             thread: Some(thread),
         })
+    }
+
+    /// The settings, if somebody changed them in a browser since `seen`.
+    pub fn new_settings(&self, seen: &mut u64) -> Option<Settings> {
+        self.web.new_settings(seen)
+    }
+
+    pub fn status(&self) -> crate::web::Status {
+        self.web.status()
+    }
+
+    pub fn host(&self) -> crate::web::Host {
+        self.web.host()
     }
 
     pub fn send(&self, command: Command) {
@@ -417,6 +190,14 @@ struct Output {
 
 impl Output {
     fn event(&self, event: Event) {
+        if let Event::Problem(text) = &event {
+            let mut s = self.snapshot.lock().unwrap();
+            let next = s.problems.back().map_or(1, |p| p.0 + 1);
+            s.problems.push_back((next, text.clone()));
+            if s.problems.len() > 20 {
+                s.problems.pop_front();
+            }
+        }
         let _ = self.events.send(event);
         (self.wake)();
     }
@@ -619,7 +400,7 @@ async fn run(
 
     let mut geo = Geo::new(data_dir.join("ip-details"));
     geo.turn(settings.ip_details);
-    let mut watched = None;
+    let mut watched = Watched::default();
 
     loop {
         out.health(Health::Starting);
@@ -651,16 +432,19 @@ async fn run(
                         }
                         None | Some(Command::Stop) => return,
                         Some(Command::CancelReview) => {}
-                        Some(Command::Watch(id)) => watched = id,
+                        Some(Command::Watch(id)) => watched.window = id,
+                        Some(Command::Look(viewer, what)) => watched.look(viewer, what),
                         // The web panel hears that its answer won't come.
                         Some(
                             Command::WatchPeer(_) | Command::ReviewFor(..) | Command::AddFor(..),
                         ) => {}
-                        Some(Command::ReviewFile(_) | Command::ReviewMagnet(_)) => {
-                            out.event(Event::Reviewed(Err(
-                                "Teal is offline. Check the settings first.".into(),
-                            )))
-                        }
+                        Some(
+                            Command::ReviewFile(_)
+                            | Command::ReviewMagnet(_)
+                            | Command::ReviewBytes(_),
+                        ) => out.event(Event::Reviewed(Err(
+                            "Teal is offline. Check the settings first.".into(),
+                        ))),
                         Some(_) => out.event(Event::Problem("Teal is offline.".into())),
                     }
                 }
@@ -680,7 +464,6 @@ async fn run(
             failed: HashSet::new(),
             last_data: HashMap::new(),
             watched: watched.clone(),
-            watched_peer: None,
             traffic: HashMap::new(),
         };
         out.snapshot.lock().unwrap().geo = geo.state();
@@ -746,12 +529,21 @@ async fn run(
                                    worker.failed.clear();
                                }
                                Some(Command::Watch(id)) => {
-                                   if watched != id {
-                                       watched = id;
+                                   if watched.window != id {
+                                       watched.window = id;
                                        worker.watched = watched.clone();
-                                       worker.traffic.clear();
                                        worker.refresh(&mut totals, &geo, false).await;
                                    }
+                               }
+                               Some(Command::WatchPeer(peer)) => {
+                                   watched.window_peer = peer;
+                                   worker.watched = watched.clone();
+                                   worker.refresh(&mut totals, &geo, false).await;
+                               }
+                               Some(Command::Look(viewer, what)) => {
+                                   watched.look(viewer, what);
+                                   worker.watched = watched.clone();
+                                   worker.refresh(&mut totals, &geo, false).await;
                                }
                                Some(command) => {
                                    worker.handle(command, &mut totals).await;
@@ -785,10 +577,32 @@ struct Worker {
     /// When a downloading torrent received something, or when it started.
     last_data: HashMap<String, Instant>,
 
-    watched: Option<String>,
-    watched_peer: Option<SocketAddr>,
-    /// Bytes received and sent per peer at the last tick, and the speeds since the one before.
-    traffic: HashMap<SocketAddr, Traffic>,
+    watched: Watched,
+    /// For each watched torrent: bytes received and sent per peer at the last tick, and the
+    /// speeds since the one before.
+    traffic: HashMap<String, HashMap<SocketAddr, Traffic>>,
+}
+
+/// Who looks at the peers of which torrent.
+#[derive(Clone, Default)]
+struct Watched {
+    window: Option<String>,
+    window_peer: Option<SocketAddr>,
+    /// In browsers.
+    others: HashMap<u64, (String, Option<SocketAddr>)>,
+}
+
+impl Watched {
+    fn look(&mut self, viewer: u64, what: Option<(String, Option<SocketAddr>)>) {
+        match what {
+            Some(what) => self.others.insert(viewer, what),
+            None => self.others.remove(&viewer),
+        };
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.window.as_deref() == Some(id) || self.others.values().any(|(t, _)| t == id)
+    }
 }
 
 /// After this time without any data a torrent does not keep others waiting.
@@ -860,6 +674,12 @@ impl Worker {
         let result = match command {
             Command::ReviewFile(path) => {
                 let review = read_torrent_file(&path).and_then(|r| self.not_added_yet(r));
+                self.out.event(Event::Reviewed(review.map_err(explain)));
+                Ok(())
+            }
+            Command::ReviewBytes(bytes) => {
+                let review = safety::review_torrent(&bytes, &[]);
+                let review = review.and_then(|r| self.not_added_yet(r));
                 self.out.event(Event::Reviewed(review.map_err(explain)));
                 Ok(())
             }
@@ -936,11 +756,11 @@ impl Worker {
             Command::Select { id, files, on } => self.select(&id, &files, on).await,
             Command::Read { id, file, requests } => self.read(&id, file, requests),
             Command::Remove { id, delete_files } => self.remove(&id, delete_files, totals).await,
-            Command::WatchPeer(peer) => {
-                self.watched_peer = peer;
-                Ok(())
-            }
-            Command::Apply(_) | Command::Watch(_) | Command::Stop => Ok(()),
+            Command::Apply(_)
+            | Command::Watch(_)
+            | Command::WatchPeer(_)
+            | Command::Look(..)
+            | Command::Stop => Ok(()),
         };
         if let Err(e) = result {
             self.out.event(Event::Problem(explain(e)));
@@ -1229,7 +1049,7 @@ impl Worker {
         )?;
         if !new.reuse_files {
             for id in &layout.wanted {
-                let path = layout.root.join(&layout.paths[*id]);
+                let path = layout.root.join(local(&layout.paths[*id]));
                 ensure!(
                     std::fs::symlink_metadata(&path).is_err(),
                     "{} already exists. Rename it, or choose to continue from existing files.",
@@ -1362,9 +1182,8 @@ impl Worker {
             self.out.event(Event::Problem(explain(e)));
         }
         let mut rows = Vec::new();
-        let mut peers_now = Vec::new();
-        let mut me = Me::default();
-        let mut peer_files = None;
+        let mut window = View::default();
+        let mut views = HashMap::new();
         for t in self.torrents() {
             let id = t.info_hash().as_string();
             let stats = t.stats();
@@ -1414,10 +1233,24 @@ impl Worker {
                 }
             });
             let layout = self.layouts.get(&id);
-            if self.watched.as_ref() == Some(&id) {
-                peers_now = self.peers(&t, geo);
-                me = self.me(&t, geo);
-                peer_files = self.peer_files(&t);
+            if self.watched.has(&id) {
+                let (peers, me) = (Arc::new(self.peers(&t, &id, geo)), self.me(&t, geo));
+                let view = |peer: Option<SocketAddr>| View {
+                    torrent: id.clone(),
+                    peers: peers.clone(),
+                    me: me.clone(),
+                    peer_files: self.peer_files(&t, &id, peer),
+                };
+                if self.watched.window.as_ref() == Some(&id) {
+                    window = view(self.watched.window_peer);
+                }
+                for (viewer, (torrent, peer)) in &self.watched.others {
+                    if *torrent == id {
+                        views.insert(*viewer, view(*peer));
+                    }
+                }
+            } else {
+                self.traffic.remove(&id);
             }
             let files = match self.files.get(&id) {
                 Some(files) => files.clone(),
@@ -1495,10 +1328,11 @@ impl Worker {
         s.session = totals.session();
         s.all_time = totals.all_time();
         s.torrents = rows.into_iter().map(|(_, t)| t).collect();
-        s.peers = peers_now;
-        s.me = me;
-        s.peer_files = peer_files;
-        s.watched = self.watched.clone();
+        s.peers = window.peers;
+        s.me = window.me;
+        s.peer_files = window.peer_files;
+        s.watched = self.watched.window.clone();
+        s.views = views;
         s.geo = geo.state();
         s.search = self.session.get_dht().map(|dht| {
             let stats = dht.stats();
@@ -1518,28 +1352,35 @@ impl Worker {
         }
     }
 
-    fn peer_files(&self, t: &ManagedTorrent) -> Option<(SocketAddr, Vec<u64>)> {
-        let peer = self.watched_peer?;
+    fn peer_files(
+        &self,
+        t: &ManagedTorrent,
+        id: &str,
+        peer: Option<SocketAddr>,
+    ) -> Option<(SocketAddr, Vec<u64>)> {
+        let peer = peer?;
         // The library may know an IPv4 address in its IPv6 form.
         let key = self
             .traffic
+            .get(id)?
             .keys()
             .find(|a| a.port() == peer.port() && a.ip().to_canonical() == peer.ip())?;
         Some((peer, t.live()?.peer_file_bytes(*key)?))
     }
 
-    fn peers(&mut self, t: &ManagedTorrent, geo: &Geo) -> Vec<Peer> {
+    fn peers(&mut self, t: &ManagedTorrent, id: &str, geo: &Geo) -> Vec<Peer> {
+        let before = self.traffic.remove(id).unwrap_or_default();
         let Some(live) = t.live() else {
-            self.traffic.clear();
             return Vec::new();
         };
+        let mut traffic_now = HashMap::new();
         let now = Instant::now();
         let pieces = t
             .with_metadata(|m| m.lengths().total_pieces())
             .unwrap_or(0)
             .max(1);
-        let before = std::mem::take(&mut self.traffic);
-        live.per_peer_stats_snapshot(Default::default())
+        let peers = live
+            .per_peer_stats_snapshot(Default::default())
             .peers
             .into_iter()
             .filter_map(|(address, p)| {
@@ -1555,7 +1396,7 @@ impl Worker {
                         up: 0,
                     },
                 };
-                self.traffic.insert(address, traffic);
+                traffic_now.insert(address, traffic);
                 let address = SocketAddr::new(address.ip().to_canonical(), address.port());
                 Some(Peer {
                     address,
@@ -1573,7 +1414,9 @@ impl Worker {
                     details: geo.look_up(address.ip()),
                 })
             })
-            .collect()
+            .collect();
+        self.traffic.insert(id.to_owned(), traffic_now);
+        peers
     }
 }
 
@@ -1647,48 +1490,4 @@ pub fn read_torrent_file(path: &Path) -> Result<Review> {
         &std::fs::read(path).with_context(|| format!("Could not read {shown}"))?,
         &[],
     )
-}
-
-/// Turns the choices from the add dialog into checked paths.
-pub fn plan(
-    review: &Review,
-    download_dir: &Path,
-    folder: Option<String>,
-    paths: Vec<String>,
-    wanted: Vec<usize>,
-) -> Result<Layout> {
-    ensure!(
-        paths.len() == review.files.len(),
-        "The file list is incomplete."
-    );
-    ensure!(
-        folder.is_some() == review.folder.is_some(),
-        "This torrent needs a folder name."
-    );
-    ensure!(
-        download_dir.is_absolute(),
-        "Choose a full folder path, such as D:\\Downloads."
-    );
-    let wanted: Vec<usize> = wanted
-        .into_iter()
-        .filter(|i| review.files.get(*i).is_some_and(|f| !f.padding))
-        .collect();
-    ensure!(!wanted.is_empty(), "Choose at least one file to download.");
-    if let Some(folder) = &folder {
-        safety::check_name(folder)?;
-    }
-    safety::check_paths(
-        paths
-            .iter()
-            .zip(&review.files)
-            .filter(|(_, f)| !f.padding)
-            .map(|(p, _)| p.as_str()),
-    )?;
-    Ok(Layout {
-        title: folder.clone().unwrap_or_else(|| paths[0].clone()),
-        root: folder.map_or_else(|| download_dir.to_owned(), |f| download_dir.join(f)),
-        paths,
-        wanted,
-        ..Default::default()
-    })
 }

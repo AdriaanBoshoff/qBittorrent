@@ -1,6 +1,6 @@
 //! Says in plain words what a torrent is doing, and why nothing seems to happen.
 
-use crate::engine::{Status, Torrent, TrackerState};
+use crate::model::{Status, Torrent, TrackerState};
 
 pub struct Activity {
     /// Two words at most, for the list.

@@ -1,12 +1,14 @@
 //! The settings dialog: categories on the left, the choices of one of them on the right.
 
 use super::{blocked::BlockedPage, parts::*, theme::*, web::WebPage};
+#[cfg(feature = "window")]
+use crate::autostart::Autostart;
 use crate::{
     adapters,
-    autostart::Autostart,
     blocks::Blocks,
+    model::{EXAMPLE_FOLDER, full_path},
     settings::{self, Settings, Sharing},
-    web::Status,
+    web::{Host, Status},
 };
 use eframe::egui::{self, DragValue, Layout, RichText, ScrollArea, Ui, vec2};
 use std::{
@@ -57,6 +59,7 @@ pub struct SettingsDialog {
     web: WebPage,
     /// Kept up to date by the window.
     pub web_status: Status,
+    host: Host,
 }
 
 const SIZE: egui::Vec2 = vec2(760.0, 470.0);
@@ -76,8 +79,11 @@ fn heading(ui: &mut Ui, text: &str) {
 }
 
 impl SettingsDialog {
-    pub fn new(settings: &Settings, blocks: Arc<Blocks>) -> Self {
+    pub fn new(settings: &Settings, blocks: Arc<Blocks>, host: Host) -> Self {
+        #[cfg(feature = "window")]
         let startup = Autostart::default().is_on();
+        #[cfg(not(feature = "window"))]
+        let startup = false;
         Self {
             page: Page::General,
             draft: settings.clone(),
@@ -98,6 +104,7 @@ impl SettingsDialog {
             adapters: adapters::all(),
             web: WebPage::default(),
             web_status: Status::Off,
+            host,
         }
     }
 
@@ -155,6 +162,7 @@ impl SettingsDialog {
                                     &mut self.draft.web,
                                     &self.before.web,
                                     &self.web_status,
+                                    self.host.windowless,
                                 ),
                             }
                         });
@@ -182,9 +190,11 @@ impl SettingsDialog {
     fn save(&mut self, file: &Path) -> Result<(), String> {
         let folder = PathBuf::from(self.download_dir.trim());
         let temp = self.temp();
-        if !folder.is_absolute() || temp.as_ref().is_some_and(|t| !t.is_absolute()) {
+        if !full_path(&folder) || temp.as_ref().is_some_and(|t| !full_path(t)) {
             self.page = Page::General;
-            return Err("Choose a full folder path, such as D:\\Downloads.".into());
+            return Err(format!(
+                "Choose a full folder path, such as {EXAMPLE_FOLDER}."
+            ));
         }
         if let Err(e) = self.draft.proxy.url() {
             self.page = Page::Privacy;
@@ -202,6 +212,7 @@ impl SettingsDialog {
         }
         self.draft.download_dir = folder;
         self.draft.temp_dir = temp;
+        #[cfg(feature = "window")]
         if self.startup != self.startup_before {
             std::env::current_exe()
                 .map_err(anyhow::Error::from)
@@ -231,6 +242,9 @@ impl SettingsDialog {
              works for torrents that are downloading now. Right-click a torrent to choose \
              another folder for it.",
         );
+        if self.host.windowless {
+            return;
+        }
         heading(ui, "Window");
         checkbox(
             ui,
@@ -238,11 +252,13 @@ impl SettingsDialog {
             false,
             "Keep running in the tray when I close the window",
         );
-        checkbox(ui, &mut self.startup, false, "Start with Windows");
-        note(
-            ui,
-            "Teal then starts in the tray, without a window. Only for your Windows account.",
-        );
+        if cfg!(feature = "window") {
+            checkbox(ui, &mut self.startup, false, "Start with Windows");
+            note(
+                ui,
+                "Teal then starts in the tray, without a window. Only for your Windows account.",
+            );
+        }
     }
 
     fn speed(&mut self, ui: &mut Ui) {
@@ -476,7 +492,9 @@ impl SettingsDialog {
 /// A path that can be typed or chosen.
 pub fn folder(ui: &mut Ui, path: &mut String) {
     ui.horizontal(|ui| {
-        field(ui, path, "D:\\Downloads", ui.available_width() - 97.0);
+        let button = if cfg!(feature = "window") { 97.0 } else { 24.0 };
+        field(ui, path, EXAMPLE_FOLDER, ui.available_width() - button);
+        #[cfg(feature = "window")]
         if secondary(ui, "Browse…", true).clicked()
             && let Some(folder) = rfd::FileDialog::new().pick_folder()
         {

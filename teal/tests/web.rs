@@ -64,6 +64,7 @@ impl Panel {
             client: Client::builder()
                 .tls_danger_accept_invalid_certs(true)
                 .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .pool_max_idle_per_host(0)
                 .build()
                 .unwrap(),
@@ -229,6 +230,122 @@ async fn adds_and_controls_a_torrent() {
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
 }
 
+/// The full interface in a browser uses these.
+#[tokio::test(flavor = "multi_thread")]
+async fn gives_a_browser_the_full_interface() {
+    let dir = tempfile::tempdir().unwrap();
+    let panel = Panel::start(dir.path()).await;
+    let sam = panel.sign_in("sam", PASSWORD).await.unwrap();
+    let guest = panel.sign_in("guest", PASSWORD).await.unwrap();
+    let full = async |who: &str, query: &str| -> Value {
+        let path = format!("/api/full?tab=1&peers=true&files=0&{query}");
+        let answer = panel.send(&path, who, None).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        answer.json().await.unwrap()
+    };
+
+    // Adding, with a new name for a file.
+    let file = torrent(dir.path()).await;
+    let review = panel.send("/api/full-review", &sam, Some(file)).await;
+    let review: Value = review.json().await.unwrap();
+    assert_eq!(review["files"].as_array().unwrap().len(), 2);
+    let chosen = |folder: &Path, first: &str| {
+        json!({
+            "download_dir": folder, "folder": "Trip", "wanted": [0, 1], "reuse_files": false,
+            "paths": [first, "b.txt"],
+        })
+    };
+    let downloads = dir.path().join("elsewhere");
+    for (folder, name) in [(Path::new("short"), "a.txt"), (&downloads, "../a.txt")] {
+        let answer = panel
+            .post("/api/full-add", &sam, chosen(folder, name))
+            .await;
+        assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "{name}");
+    }
+    let good = chosen(&downloads, "a.txt");
+    let refused = panel.post("/api/full-add", &guest, good.clone()).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let answer = panel.post("/api/full-add", &sam, good).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    until("torrent", || !panel.engine.snapshot().torrents.is_empty()).await;
+
+    // Everything for the selected torrent, and the files only once.
+    let id = panel.engine.snapshot().torrents[0].id.clone();
+    let all = full(&sam, &format!("torrent={id}")).await;
+    let shown = &all["snapshot"]["torrents"][0];
+    assert_eq!(shown["files"][0]["path"], "a.txt");
+    assert!(shown["folder"].as_str().unwrap().contains("elsewhere"));
+    let again = format!("torrent={id}&files={}", all["files_mark"]);
+    let path = format!("/api/full?tab=1&peers=true&{again}");
+    let again: Value = panel.send(&path, &sam, None).await.json().await.unwrap();
+    assert_eq!(again["snapshot"]["torrents"][0]["files"], json!([]));
+    let mut watched = Value::Null;
+    for _ in 0..100 {
+        watched = full(&sam, &format!("torrent={id}")).await["snapshot"]["watched"].clone();
+        if !watched.is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(watched, json!(id));
+
+    // Nobody gets a secret, and somebody who may only look gets no folders either.
+    let hash = &panel.settings.web.users[0].hash;
+    let folder = dir.path().file_name().unwrap().to_str().unwrap();
+    let (admin, viewer) = (
+        full(&sam, "").await.to_string(),
+        full(&guest, &format!("torrent={id}")).await.to_string(),
+    );
+    assert!(!admin.contains(hash.as_str()) && admin.contains(folder));
+    assert!(
+        !viewer.contains(hash.as_str()) && !viewer.contains(folder),
+        "{viewer}"
+    );
+
+    // Commands and settings. The other user keeps the password that nobody sent.
+    let mut new = all["settings"][1].clone();
+    new["web"]["users"][0]["password"] = json!("a new password");
+    let apply = json!({ "Command": { "Apply": new } });
+    let refused = panel.post("/api/command", &guest, apply.clone()).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let answer = panel.post("/api/command", &sam, apply).await;
+    assert_eq!(
+        answer.status(),
+        StatusCode::OK,
+        "{}",
+        answer.text().await.unwrap()
+    );
+    assert!(panel.sign_in("sam", "a new password").await.is_ok());
+    assert!(panel.sign_in("guest", PASSWORD).await.is_ok());
+    let sam = panel.sign_in("sam", "a new password").await.unwrap();
+    let mut seen = 1;
+    assert!(panel.engine.new_settings(&mut seen).is_some());
+    let pause = json!({ "Command": { "Pause": id } });
+    assert_eq!(
+        panel.post("/api/command", &sam, pause).await.status(),
+        StatusCode::OK
+    );
+    until("pause", || {
+        panel.engine.snapshot().torrents[0].status == teal::engine::Status::Paused
+    })
+    .await;
+
+    // A block list from the user's own device. Its name can't lead anywhere.
+    let list = b"Somebody:192.0.2.1-192.0.2.9\n".to_vec();
+    for (name, who, status) in [
+        ("..%2Fsettings.json", &sam, StatusCode::BAD_REQUEST),
+        ("mine.p2p", &guest, StatusCode::FORBIDDEN),
+        ("mine.p2p", &sam, StatusCode::OK),
+    ] {
+        let path = format!("/api/blocklist?name={name}");
+        let answer = panel.send(&path, who, Some(list.clone())).await;
+        assert_eq!(answer.status(), status, "{name}");
+    }
+    let lists = full(&sam, "").await["blocks"]["lists"].clone();
+    assert_eq!(lists[0]["name"], "mine.p2p");
+    assert!(!dir.path().join("data/import").exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn keeps_strangers_out() {
     let dir = tempfile::tempdir().unwrap();
@@ -247,12 +364,42 @@ async fn keeps_strangers_out() {
         let answer = panel.send("/api/state", cookie, None).await;
         assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
     }
-    for path in ["/api/review", "/api/add", "/api/torrents/1/delete"] {
+    let answer = panel.send("/api/full?tab=1", "", None).await;
+    assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+    for path in [
+        "/api/review",
+        "/api/add",
+        "/api/torrents/1/delete",
+        "/api/command",
+        "/api/full-review",
+        "/api/full-add",
+        "/api/blocklist?name=a",
+    ] {
         let status = panel.post(path, "", json!([])).await.status();
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
     }
+    // Plain HTTP leads to HTTPS and shows nothing else.
     let plain = panel.base.replace("https", "http");
-    assert!(panel.client.get(plain).send().await.is_err());
+    let answer = panel
+        .client
+        .get(format!("{plain}/api/state?a=b"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        answer.headers()["location"],
+        format!("{}/api/state?a=b", panel.base).as_str()
+    );
+    assert!(answer.text().await.unwrap().is_empty());
+    let odd = panel
+        .client
+        .get(&plain)
+        .header("host", "evil.example/x?")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(odd.status(), StatusCode::BAD_REQUEST);
 
     // Another website can't use the session.
     let sam = panel.sign_in("sam", PASSWORD).await.unwrap();
@@ -307,6 +454,56 @@ async fn keeps_strangers_out() {
     panel.apply(|web| (web.on, web.block) = (false, String::new()));
     until("off", || panel.engine.web.status() == Status::Off).await;
     assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, panel.settings.web.port)).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn works_without_https_when_chosen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut panel = Panel::start(dir.path()).await;
+    let old = panel.sign_in("sam", PASSWORD).await.unwrap();
+    panel.apply(|web| web.https = false);
+    let plain = |s: &Status| {
+        matches!(
+            s,
+            Status::Running {
+                fingerprint: None,
+                ..
+            }
+        )
+    };
+    until("http", || plain(&panel.engine.web.status())).await;
+    panel.base = panel.base.replace("https", "http");
+
+    let body = json!({ "name": "sam", "password": PASSWORD });
+    let answer = panel.post("/api/login", "", body).await;
+    let cookie = answer.headers()["set-cookie"].to_str().unwrap().to_owned();
+    assert!(
+        cookie.starts_with("teal=") && !cookie.contains("Secure") && cookie.contains("HttpOnly")
+    );
+    let sam = cookie.split(';').next().unwrap().to_owned();
+    assert_eq!(
+        panel.send("/api/state", &sam, None).await.status(),
+        StatusCode::OK
+    );
+    let old = old.replace("__Host-teal", "teal");
+    assert_eq!(
+        panel.send("/api/state", &old, None).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // What was sent without HTTPS is worth nothing after it is back.
+    panel.apply(|web| web.https = true);
+    until("https", || {
+        let status = panel.engine.web.status();
+        matches!(status, Status::Running { .. }) && !plain(&status)
+    })
+    .await;
+    panel.base = panel.base.replace("http", "https");
+    let sam = sam.replace("teal=", "__Host-teal=");
+    assert_eq!(
+        panel.send("/api/state", &sam, None).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 async fn futures<F: Future>(all: Vec<F>) -> Vec<F::Output> {
