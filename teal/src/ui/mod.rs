@@ -13,7 +13,8 @@ mod video;
 pub mod window;
 
 use crate::{
-    engine::{Command, Engine, Event, HISTORY, Health, Snapshot, Status, Torrent, Usage},
+    engine::{Command, Engine, Event, Health, Snapshot, Status, Torrent, Usage},
+    history::{POINTS, Period},
     settings::{self, Settings, Sharing},
 };
 use add::{Action, AddDialog, Draft};
@@ -112,6 +113,9 @@ pub struct App {
     pub tab: Tab,
     files: files::FilesTab,
     peer_sort: Option<(peers::Column, bool)>,
+    pub period: Period,
+    /// How high the details are at first. They can be resized.
+    pub details_size: f32,
     /// The torrent whose peers the engine was asked to list.
     watching: Option<String>,
     pub dialog: Option<Dialog>,
@@ -144,6 +148,8 @@ impl App {
             tab: Tab::Overview,
             files: Default::default(),
             peer_sort: None,
+            period: Period::default(),
+            details_size: 300.0,
             watching: None,
             dialog: None,
             playback: None,
@@ -749,47 +755,18 @@ impl App {
             }
             Tab::Overview => {}
         }
-        ui.columns(2, |columns| {
-            let ui = &mut columns[0];
-            if let Some(error) = &t.error {
-                ui.colored_label(DANGER, error);
-            }
-            let have = if t.have == t.size {
-                format!("{} downloaded", size(t.size))
-            } else {
-                format!("{} of {} downloaded", size(t.have), size(t.size))
-            };
-            let peers = match t.peers {
-                0 => "nobody".into(),
-                n => format!(
-                    "{n} {}: {} seeding, {} downloading",
-                    if n == 1 { "peer" } else { "peers" },
-                    t.seeders,
-                    n.saturating_sub(t.seeders)
-                ),
-            };
-            for line in [
-                have,
-                format!("{} uploaded, ratio {:.2}", size(t.uploaded), t.ratio()),
-                format!(
-                    "Connected to {peers}{}",
-                    if t.private {
-                        " on a private tracker"
-                    } else {
-                        ""
-                    }
-                ),
-            ] {
-                ui.label(line);
-            }
-            ui.add(Label::new(dim(format!("Saved in {}", t.folder.display()))).truncate());
-
-            let ui = &mut columns[1];
-            ui.label(dim("Download speed, last 5 minutes").small());
-            graph(ui, t);
-        });
+        // The graph uses the space below the text, if there is enough of it.
+        if ui.available_height() > 235.0 {
+            overview(ui, t);
+            ui.add_space(10.0);
+            graph(ui, t, &mut self.period);
+        } else {
+            ui.columns(2, |columns| {
+                overview(&mut columns[0], t);
+                graph(&mut columns[1], t, &mut self.period);
+            });
+        }
     }
-
     /// Opens only the folder, never a downloaded file.
     fn open_folder(&mut self, folder: &Path) {
         #[cfg(windows)]
@@ -1096,8 +1073,61 @@ fn state(t: &Torrent) -> String {
     }
 }
 
-fn graph(ui: &mut Ui, t: &Torrent) {
-    let height = ui.available_height().clamp(40.0, 110.0);
+/// What there is to say about a torrent.
+fn overview(ui: &mut Ui, t: &Torrent) {
+    if let Some(error) = &t.error {
+        ui.colored_label(DANGER, error);
+    }
+    let have = if t.have == t.size {
+        format!("{} downloaded", size(t.size))
+    } else {
+        format!("{} of {} downloaded", size(t.have), size(t.size))
+    };
+    let peers = match t.peers {
+        0 => "nobody".into(),
+        n => format!(
+            "{n} {}: {} seeding, {} downloading",
+            if n == 1 { "peer" } else { "peers" },
+            t.seeders,
+            n.saturating_sub(t.seeders)
+        ),
+    };
+    for line in [
+        have,
+        format!("{} uploaded, ratio {:.2}", size(t.uploaded), t.ratio()),
+        format!(
+            "Connected to {peers}{}",
+            if t.private {
+                " on a private tracker"
+            } else {
+                ""
+            }
+        ),
+    ] {
+        ui.label(line);
+    }
+    ui.add(Label::new(dim(format!("Saved in {}", t.folder.display()))).truncate());
+}
+
+/// Fills the space that is left. A gap in the line is a time when Teal was closed.
+fn graph(ui: &mut Ui, t: &Torrent, period: &mut Period) {
+    let values = t.history.values(*period);
+    let peak = values.iter().flatten().copied().max().unwrap_or(0);
+    ui.horizontal(|ui| {
+        ui.label(dim("Download speed").small());
+        for p in Period::ALL {
+            let name = RichText::new(p.name()).small();
+            if ui.selectable_label(*period == p, name).clicked() {
+                *period = p;
+            }
+        }
+        if peak >= 1000 {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(dim(format!("Peak {}", speed(peak as u64))).small());
+            });
+        }
+    });
+    let height = ui.available_height().max(40.0);
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     response.widget_info(|| {
@@ -1109,43 +1139,37 @@ fn graph(ui: &mut Ui, t: &Torrent) {
     });
     let bottom = Stroke::new(1.0, TRACK);
     ui.painter().hline(rect.x_range(), rect.bottom(), bottom);
-    let peak = t.history.iter().copied().max().unwrap_or(0);
-    if peak < 1000 || t.history.len() < 2 {
+    if peak < 1000 {
         return;
     }
-    let step = rect.width() / (HISTORY - 1) as f32;
-    let start = rect.right() - step * (t.history.len() - 1) as f32;
-    let plot = rect.height() - 20.0;
-    let line: Vec<_> = t
-        .history
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            pos2(
-                start + step * i as f32,
-                rect.bottom() - plot * (*v as f32 / peak as f32),
-            )
-        })
-        .collect();
+    let step = rect.width() / (POINTS - 1) as f32;
+    let start = rect.right() - step * (values.len() - 1) as f32;
+    let place = |i: usize, v: u32| {
+        pos2(
+            start + step * i as f32,
+            rect.bottom() - (rect.height() - 4.0) * (v as f32 / peak as f32),
+        )
+    };
+    let below = ui.painter().add(Shape::Noop);
     let mut fill = egui::Mesh::default();
-    for (i, p) in line.iter().enumerate() {
-        fill.colored_vertex(*p, TEAL_DEEP);
-        fill.colored_vertex(pos2(p.x, rect.bottom()), TEAL_DEEP);
-        if i > 0 {
-            let n = i as u32 * 2;
-            fill.add_triangle(n - 2, n - 1, n);
-            fill.add_triangle(n - 1, n, n + 1);
+    let mut line = Vec::new();
+    for i in 0..=values.len() {
+        if let Some(v) = values.get(i).copied().flatten() {
+            let p = place(i, v);
+            let n = fill.vertices.len() as u32;
+            fill.colored_vertex(p, TEAL_DEEP);
+            fill.colored_vertex(pos2(p.x, rect.bottom()), TEAL_DEEP);
+            if !line.is_empty() {
+                fill.add_triangle(n - 2, n - 1, n);
+                fill.add_triangle(n - 1, n, n + 1);
+            }
+            line.push(p);
+        } else if !line.is_empty() {
+            let part = std::mem::take(&mut line);
+            ui.painter().add(Shape::line(part, Stroke::new(2.0, TEAL)));
         }
     }
-    ui.painter().add(fill);
-    ui.painter().add(Shape::line(line, Stroke::new(2.0, TEAL)));
-    ui.painter().text(
-        rect.left_top(),
-        Align2::LEFT_TOP,
-        format!("Peak {}", speed(peak)),
-        FontId::proportional(13.0),
-        TEXT_DIM,
-    );
+    ui.painter().set(below, fill);
 }
 
 impl eframe::App for App {
@@ -1194,7 +1218,7 @@ impl eframe::App for App {
             .show(ui, |ui| self.sidebar(ui));
         if let Some(t) = self.selected() {
             Panel::bottom("details")
-                .default_size(300.0)
+                .default_size(self.details_size)
                 .size_range(200.0..=520.0)
                 .resizable(true)
                 .show_separator_line(false)

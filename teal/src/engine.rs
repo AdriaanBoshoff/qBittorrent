@@ -3,6 +3,7 @@
 
 use crate::{
     geo::{Details, Geo, GeoState},
+    history::{self, History},
     safety::{self, Review},
     settings::{self, Settings, Sharing},
     storage::{Layout, Layouts, SafeStorageFactory},
@@ -16,7 +17,7 @@ use librqbit::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     net::{Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -29,8 +30,6 @@ use tokio::{
 };
 
 const MAGNET_TIMEOUT: Duration = Duration::from_secs(180);
-/// Five minutes of speed history, one value per second.
-pub const HISTORY: usize = 300;
 
 pub struct NewTorrent {
     pub review: Review,
@@ -115,7 +114,7 @@ pub struct Torrent {
     pub folder: PathBuf,
     pub files: Arc<Vec<FileRow>>,
     pub file_have: Vec<u64>,
-    pub history: VecDeque<u64>,
+    pub history: Arc<History>,
 }
 
 impl Torrent {
@@ -377,6 +376,7 @@ async fn open_session(
 
 const UPLOADED: &str = "uploaded.json";
 const USAGE: &str = "usage.json";
+const HISTORY: &str = "history.json";
 
 /// Upload totals survive restarts; the library only counts the current run.
 #[derive(Default)]
@@ -388,6 +388,7 @@ struct Totals {
     /// This start, without the library session that runs now.
     earlier: Usage,
     now: Usage,
+    history: HashMap<String, Arc<History>>,
 }
 
 impl Totals {
@@ -409,6 +410,10 @@ impl Totals {
     fn save(&self, data_dir: &Path) {
         let _ = settings::save(&data_dir.join(UPLOADED), &self.total);
         let _ = settings::save(&data_dir.join(USAGE), &self.all_time());
+    }
+
+    fn save_history(&self, data_dir: &Path) {
+        let _ = settings::save(&data_dir.join(HISTORY), &self.history);
     }
 
     fn update(&mut self, id: &str, now: u64) -> u64 {
@@ -439,6 +444,7 @@ async fn run(
     let mut totals = Totals {
         total,
         before,
+        history: settings::load(&data_dir.join(HISTORY)).unwrap_or_default(),
         ..Default::default()
     };
     let layouts = match Layouts::open(data_dir.join("layouts.json")) {
@@ -492,7 +498,7 @@ async fn run(
             out: out.clone(),
             review: None,
             files: HashMap::new(),
-            history: HashMap::new(),
+
             watched: watched.clone(),
             traffic: HashMap::new(),
         };
@@ -507,6 +513,9 @@ async fn run(
                     ticks += 1;
                     if ticks % 30 == 0 {
                         totals.save(&data_dir);
+                    }
+                    if ticks % 300 == 0 {
+                        totals.save_history(&data_dir);
                     }
                 }
                 command = commands.recv() => match command {
@@ -555,6 +564,7 @@ async fn run(
         worker.cancel_review();
         worker.refresh(&mut totals, &geo, false).await;
         totals.save(&data_dir);
+        totals.save_history(&data_dir);
         worker.session.stop().await;
         if !restart {
             return;
@@ -569,7 +579,7 @@ struct Worker {
     out: Output,
     review: Option<JoinHandle<()>>,
     files: HashMap<String, Arc<Vec<FileRow>>>,
-    history: HashMap<String, VecDeque<u64>>,
+
     watched: Option<String>,
     /// Bytes received and sent per peer at the last tick, and the speeds since the one before.
     traffic: HashMap<SocketAddr, Traffic>,
@@ -832,7 +842,7 @@ impl Worker {
             totals.total.remove(id);
             totals.last.remove(id);
             self.files.remove(id);
-            self.history.remove(id);
+            totals.history.remove(id);
             self.layouts.set(id, None)?;
         }
         result
@@ -885,12 +895,9 @@ impl Worker {
                     l.snapshot.peer_stats.live_seeders as usize,
                 )
             });
-            let history = self.history.entry(id.clone()).or_default();
+            let history = totals.history.entry(id.clone()).or_default();
             if record {
-                history.push_back(down);
-                if history.len() > HISTORY {
-                    history.pop_front();
-                }
+                Arc::make_mut(history).add(history::now(), down);
             }
             rows.push((
                 t.id(),

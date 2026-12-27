@@ -13,6 +13,7 @@ use std::{
 use teal::{
     engine::{FileRow, Health, Peer, Snapshot, Status, Torrent, Usage},
     geo::{Details, GeoState, Network},
+    history::{History, Period},
     safety::{Review, ReviewFile, risk},
     settings::Settings,
     ui::{
@@ -34,15 +35,18 @@ fn torrent(
     ratio: f64,
 ) -> Torrent {
     let size = (gb * 1e9) as u64;
-    let history = (0..300)
-        .map(|i| {
-            let x = i as f64;
-            (down
-                * 1e6
-                * (0.35 + x / 460.0 + 0.09 * (x / 9.0).sin() + 0.05 * (x / 3.7).cos()).min(1.0))
-                as u64
-        })
-        .collect();
+    let mut history = History::default();
+    for i in 0..86_400u64 {
+        // Teal was closed for four hours, and once for a minute.
+        if (30_000..44_400).contains(&i) || (86_150..86_210).contains(&i) {
+            continue;
+        }
+        let x = i as f64 % 300.0;
+        let value = down
+            * 1e6
+            * (0.35 + x / 460.0 + 0.09 * (x / 9.0).sin() + 0.05 * (x / 3.7).cos()).min(1.0);
+        history.add(1_800_000_000 + i, value as u64);
+    }
     let file = |path: &str, share: f64, wanted| FileRow {
         path: path.into(),
         len: (size as f64 * share) as u64,
@@ -72,7 +76,7 @@ fn torrent(
         folder: PathBuf::from("C:\\Users\\me\\Downloads\\Torrents"),
         file_have: files.iter().map(|f| (f.len as f64 * have) as u64).collect(),
         files: Arc::new(files),
-        history,
+        history: Arc::new(history),
     }
 }
 
@@ -342,7 +346,7 @@ struct Preview {
     frame: u32,
 }
 
-const SCENES: [&str; 14] = [
+const SCENES: [&str; 15] = [
     "player",
     "player_waiting",
     "player_music",
@@ -357,6 +361,7 @@ const SCENES: [&str; 14] = [
     "settings",
     "remove",
     "empty",
+    "main_tall",
 ];
 
 impl Preview {
@@ -394,6 +399,7 @@ impl Preview {
                     delete_files: true,
                 });
             }
+            "main_tall" => (app.details_size, app.period) = (500.0, Period::Day),
             "empty" => (app.snapshot.torrents, app.selected) = (Vec::new(), None),
             _ => {}
         }
@@ -418,7 +424,19 @@ impl eframe::App for Preview {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.format = frame.wgpu_render_state().map(|s| s.target_format);
+        // A second argument draws only the scenes that start with it.
+        let only = std::env::args().nth(2).unwrap_or_default();
+        while self.frame == 0 && !SCENES[self.scene].starts_with(&only) {
+            self.scene += 1;
+            if self.scene == SCENES.len() {
+                self.scene = 0;
+                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
         if self.frame == 0 {
+            // Forgets the sizes of the panels.
+            ui.ctx().data_mut(|d| d.clear());
             self.set_scene();
         }
         match &mut self.player {
