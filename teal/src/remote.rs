@@ -42,6 +42,8 @@ fn ask<T: serde::de::DeserializeOwned>(
         None => ehttp::Request::get(path),
     };
     request.headers = ehttp::Headers::new(&[("X-Teal", "1"), ("Content-Type", "application/json")]);
+    // Without this, the browser leaves out the cookie that says who is signed in.
+    request.credentials = ehttp::Credentials::SameOrigin;
     ehttp::fetch(request, move |answer| {
         then(match answer {
             Err(_) => Err("Teal can't be reached. Is it still running?".into()),
@@ -314,10 +316,12 @@ fn send_next(shared: Arc<Mutex<Inner>>, tell: Sender<Event>, ctx: Context) {
     inner.sending = true;
     drop(inner);
     ask::<serde_json::Value>("api/command", Some(body), move |answer| {
+        let mut inner = shared.lock().unwrap();
         if let Err(e) = answer {
             let _ = tell.send(Event::Problem(e));
+            // The window may show settings that Teal refused, so it gets the real ones again.
+            (inner.want.settings, inner.settings_version) = (None, 0);
         }
-        let mut inner = shared.lock().unwrap();
         // The next news show what the command did.
         (inner.sending, inner.asked) = (false, None);
         drop(inner);

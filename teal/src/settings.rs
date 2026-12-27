@@ -203,6 +203,13 @@ pub fn load_settings(path: &Path) -> Result<Settings> {
 }
 
 /// Writes to a temporary file first, so a crash can't leave half a file.
+/// A browser has no files. Teal saves the settings when it gets them.
+#[cfg(not(feature = "engine"))]
+pub fn save<T: Serialize>(_: &Path, _: &T) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(feature = "engine")]
 pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let temp = path.with_extension("tmp");
     std::fs::write(&temp, serde_json::to_vec_pretty(value)?)

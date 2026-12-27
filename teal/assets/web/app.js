@@ -37,6 +37,14 @@ async function ask(path, body) {
 const simple = $("simple");
 simple.checked = innerWidth < 760;
 async function startFull() {
+  // It reloads the page when the sign-in has ended. Too often means that something is wrong.
+  const starts = JSON.parse(sessionStorage.getItem("starts") || "[]").filter((t) => Date.now() - t < 20000);
+  if (starts.length >= 4) {
+    simple.checked = true;
+    why = "The full interface could not stay open, so this is the simple page.";
+    return false;
+  }
+  sessionStorage.setItem("starts", JSON.stringify([...starts, Date.now()]));
   $("sign-in").hidden = true;
   $("loading").hidden = false;
   try {
@@ -51,7 +59,7 @@ async function startFull() {
     $("teal").hidden = true;
     $("loading").hidden = true;
     simple.checked = true;
-    $("notice").textContent = "This browser can't show the full interface, so this is the simple page.";
+    why = "This browser can't show the full interface, so this is the simple page.";
     return false;
   }
 }
@@ -59,7 +67,7 @@ async function startFull() {
 let open = null;      // the torrent whose details are shown
 let files = [];
 let timer = 0;
-let first = true;
+let why = "";
 let admin = false;
 let removing = null;
 const rows = new Map();
@@ -87,8 +95,7 @@ async function refresh() {
     const sum = (key) => s.torrents.reduce((n, t) => n + t[key], 0);
     $("speed").textContent = s.online
       ? `${size(sum("down"))}/s down, ${size(sum("up"))}/s up` : "Teal is offline";
-    if (!first) $("notice").textContent = "";
-    first = false;
+    $("notice").textContent = why;
     $("empty").hidden = s.torrents.length > 0;
     const seen = new Set();
     s.torrents.forEach((t, i) => {
