@@ -15,6 +15,17 @@ fn count(n: usize, what: &str) -> String {
 /// `search` is true when the public peer search is on.
 pub fn activity(t: &Torrent, search: bool) -> Activity {
     let is = |short, long: String| Activity { short, long };
+    if let Some(m) = &t.moving {
+        let share = (m.done as f64 / m.total.max(1) as f64 * 100.0) as u64;
+        return is(
+            "Moving files",
+            format!(
+                "Moving files to {}, {}% done",
+                m.to.display(),
+                share.min(100)
+            ),
+        );
+    }
     match t.status {
         Status::Checking if t.have == 0 => is("Checking", "Waiting to check the files".into()),
         Status::Checking => is(
@@ -165,6 +176,11 @@ mod tests {
             trackers: Vec::new(),
             private: false,
             folder: Default::default(),
+            later: None,
+            own_folder: None,
+            temp_choice: Default::default(),
+            settled: false,
+            moving: None,
             files: Default::default(),
             file_have: Vec::new(),
             history: Default::default(),

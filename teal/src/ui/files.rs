@@ -27,13 +27,18 @@ pub struct FilesTab {
 pub enum Action {
     Send(Command),
     Play(usize),
+    Rename {
+        files: Vec<usize>,
+        part: Option<usize>,
+        name: String,
+    },
 }
 
 fn build(t: &Torrent, collapsed: &HashSet<String>) -> Vec<Row> {
     let files = || t.files.iter().enumerate().filter(|(_, f)| !f.padding);
-    let folder = t.folder.file_name().map(|n| n.to_string_lossy());
+    let folder = t.own_folder.clone().unwrap_or_else(|| t.name.clone());
     tree::rows(
-        folder.as_deref().filter(|_| files().count() > 1),
+        (files().count() > 1).then_some(folder.as_str()),
         files().map(|(i, f)| (i, f.path.split('\\').collect())),
         collapsed,
     )
@@ -56,7 +61,14 @@ impl FilesTab {
             .show_rows(ui, HEIGHT, self.rows.len(), |ui, range| {
                 for row in &self.rows[range] {
                     let closed = row.folder.as_ref().map(|f| self.collapsed.contains(f));
-                    let (arrow, change, play) = show_row(ui, t, row, closed);
+                    let (arrow, change, play, rename) = show_row(ui, t, row, closed);
+                    if rename {
+                        action = Some(Action::Rename {
+                            files: row.files.clone(),
+                            part: row.part,
+                            name: row.label.clone(),
+                        });
+                    }
                     if play {
                         action = row.files.first().copied().map(Action::Play);
                     }
@@ -81,13 +93,13 @@ impl FilesTab {
 }
 
 /// Returns whether the arrow was clicked, the new choice if the checkbox was, and
-/// whether Play was clicked.
+/// whether Play and Rename were clicked.
 fn show_row(
     ui: &mut Ui,
     t: &Torrent,
     row: &Row,
     closed: Option<bool>,
-) -> (bool, Option<bool>, bool) {
+) -> (bool, Option<bool>, bool, bool) {
     let have = |i: usize| t.file_have.get(i).copied().unwrap_or(0);
     let wanted = row.files.iter().filter(|i| t.files[**i].wanted);
     let count = wanted.clone().count();
@@ -96,7 +108,7 @@ fn show_row(
     let (mut arrow, mut change, mut play) = (false, None, false);
 
     let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+        ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click());
     if response.contains_pointer() {
         ui.painter().rect_filled(rect, 6, RAISED);
     }
@@ -161,5 +173,14 @@ fn show_row(
             play = ui.button("Play").clicked();
         });
     }
-    (arrow, change, play)
+    let mut rename = false;
+    if row.part.is_some() || t.own_folder.is_some() {
+        response.context_menu(|ui| {
+            if ui.button("Rename…").clicked() {
+                rename = true;
+                ui.close();
+            }
+        });
+    }
+    (arrow, change, play, rename)
 }

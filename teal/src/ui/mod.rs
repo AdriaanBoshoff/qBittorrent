@@ -20,8 +20,9 @@ use crate::{
     blocks::Blocks,
     engine::{Command, Engine, Event, Health, Snapshot, Status, Torrent, Usage},
     history::{POINTS, Period},
+    safety,
     settings::{Settings, Sharing, save, take_quit, take_request},
-    storage::Ratio,
+    storage::{Ratio, Temp},
 };
 use add::{Action, AddDialog, Draft};
 use blocked::BanDialog;
@@ -105,6 +106,14 @@ pub enum Dialog {
     },
     Settings(Box<SettingsDialog>),
     Ban(Box<BanDialog>),
+    /// Another name for a file or folder of a torrent.
+    Rename {
+        id: String,
+        files: Vec<usize>,
+        part: Option<usize>,
+        name: String,
+        before: String,
+    },
 }
 
 pub struct App {
@@ -648,6 +657,9 @@ impl App {
                             ui.close();
                         }
                         ui.menu_button("Sharing limit", |ui| self.ratio_menu(ui, t));
+                        ui.add_enabled_ui(!t.settled, |ui| {
+                            ui.menu_button("Temporary folder", |ui| self.temp_menu(ui, t));
+                        });
                         ui.separator();
                         let on = matches!(t.status, Status::Downloading | Status::Seeding)
                             && !t.trackers.is_empty();
@@ -756,6 +768,31 @@ impl App {
         }
     }
 
+    fn temp_menu(&self, ui: &mut Ui, t: &Torrent) {
+        let global = match &self.settings.temp_dir {
+            Some(folder) => format!("As in the settings: {}", folder.display()),
+            None => "As in the settings: none".into(),
+        };
+        let mut choice = None;
+        if radio(ui, t.temp_choice == Temp::AsInSettings, &global).clicked() {
+            choice = Some(Temp::AsInSettings);
+        }
+        if radio(ui, t.temp_choice == Temp::Off, "None").clicked() {
+            choice = Some(Temp::Off);
+        }
+        if let Temp::At(folder) = &t.temp_choice {
+            let _ = radio(ui, true, &folder.display().to_string());
+        }
+        if ui.button("Choose a folder…").clicked() {
+            choice = rfd::FileDialog::new().pick_folder().map(Temp::At);
+            ui.close();
+        }
+        if let Some(choice) = choice {
+            self.send(Command::SetTemp(t.id.clone(), choice));
+            ui.close();
+        }
+    }
+
     fn arrow_keys(&mut self, ui: &Ui, list: &[Torrent]) {
         if self.dialog.is_some() || ui.ctx().memory(|m| m.focused().is_some()) {
             return;
@@ -836,6 +873,15 @@ impl App {
             Tab::Files => {
                 match self.files.show(ui, t) {
                     Some(files::Action::Send(command)) => self.send(command),
+                    Some(files::Action::Rename { files, part, name }) => {
+                        self.dialog = Some(Dialog::Rename {
+                            id: t.id.clone(),
+                            files,
+                            part,
+                            before: name.clone(),
+                            name,
+                        });
+                    }
                     Some(files::Action::Play(file)) => {
                         let ctx = ui.ctx().clone();
                         self.play(&ctx, t, file);
@@ -974,6 +1020,42 @@ impl App {
                         self.send(Command::Remove {
                             id: id.clone(),
                             delete_files: *delete_files,
+                        });
+                        keep = false;
+                    }
+                    if secondary(ui, "Cancel", true).clicked() {
+                        keep = false;
+                    }
+                });
+            }
+            Dialog::Rename {
+                id,
+                files,
+                part,
+                name,
+                before,
+            } => {
+                ui.set_width(460.0);
+                ui.heading("Rename");
+                ui.add_space(4.0);
+                let edit = field(ui, name, before, ui.available_width() - 24.0);
+                if ui.ctx().memory(|m| m.focused().is_none()) && !edit.lost_focus() {
+                    edit.request_focus();
+                }
+                let problem = safety::check_name(name.trim()).err();
+                if let Some(problem) = &problem {
+                    ui.colored_label(DANGER, format!("{problem:#}"));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let ok = problem.is_none() && name.trim() != before.as_str();
+                    if primary(ui, "Rename", ok).clicked() || enter && ok {
+                        self.send(Command::Rename {
+                            id: id.clone(),
+                            files: files.clone(),
+                            part: *part,
+                            name: name.trim().to_owned(),
                         });
                         keep = false;
                     }
@@ -1121,7 +1203,15 @@ fn overview(ui: &mut Ui, t: &Torrent, now: String) {
     ] {
         ui.label(line);
     }
-    ui.add(Label::new(dim(format!("Saved in {}", t.folder.display()))).truncate());
+    let place = match &t.later {
+        Some(later) => format!(
+            "In {} until it is complete, then in {}",
+            t.folder.display(),
+            later.display()
+        ),
+        None => format!("Saved in {}", t.folder.display()),
+    };
+    ui.add(Label::new(dim(&place)).truncate());
 }
 
 /// Fills the space that is left. A gap in the line is a time when Teal was closed.

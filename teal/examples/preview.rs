@@ -13,7 +13,9 @@ use std::{
 };
 use teal::{
     blocks::{Blocks, Rule, parse},
-    engine::{FileRow, Health, Peer, Snapshot, Status, Torrent, Tracker, TrackerState, Usage},
+    engine::{
+        FileRow, Health, Moving, Peer, Snapshot, Status, Torrent, Tracker, TrackerState, Usage,
+    },
     geo::{Details, GeoState, Network},
     history::{History, Period},
     safety::{Review, ReviewFile, risk},
@@ -82,6 +84,11 @@ fn torrent(
         trackers: trackers(),
         private: false,
         folder: PathBuf::from("C:\\Users\\me\\Downloads\\Torrents"),
+        later: None,
+        own_folder: Some(name.into()),
+        temp_choice: Default::default(),
+        settled: false,
+        moving: None,
         file_have: files.iter().map(|f| (f.len as f64 * have) as u64).collect(),
         files: Arc::new(files),
         history: Arc::new(history),
@@ -406,7 +413,7 @@ struct Preview {
     out: PathBuf,
 }
 
-const SCENES: [&str; 20] = [
+const SCENES: [&str; 22] = [
     "player",
     "player_waiting",
     "player_music",
@@ -425,6 +432,8 @@ const SCENES: [&str; 20] = [
     "settings",
     "remove",
     "ban",
+    "rename_file",
+    "moving",
     "empty",
     "main_tall",
 ];
@@ -472,6 +481,24 @@ impl Preview {
                     .find(|p| p.address.is_ipv6())
                     .unwrap();
                 app.dialog = Some(Dialog::Ban(Box::new(BanDialog::new(peer, "Sintel"))));
+            }
+            "rename_file" => {
+                app.dialog = Some(Dialog::Rename {
+                    id: String::new(),
+                    files: vec![0],
+                    part: Some(0),
+                    name: "Night.mp4".into(),
+                    before: "Night.mp4".into(),
+                });
+            }
+            "moving" => {
+                let t = &mut app.snapshot.torrents[0];
+                t.later = Some("D:\\Films".into());
+                t.moving = Some(Moving {
+                    to: "D:\\Films\\ubuntu".into(),
+                    done: 43,
+                    total: 100,
+                });
             }
             "remove" => {
                 let t = &app.snapshot.torrents[0];

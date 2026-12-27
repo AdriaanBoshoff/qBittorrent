@@ -43,12 +43,61 @@ pub struct Layout {
     pub moving: bool,
     #[serde(default)]
     pub ratio: Ratio,
+    /// Where the files are while the torrent is unfinished, if that is not `root`.
+    #[serde(default)]
+    pub temp: Option<PathBuf>,
+    #[serde(default)]
+    pub temp_choice: Temp,
+    /// The torrent was complete before, so it never goes back to the temporary folder.
+    #[serde(default)]
+    pub settled: bool,
+    /// Set during a move: how the layout will be afterwards.
+    #[serde(default)]
+    pub going: Option<Box<Layout>>,
+    /// Set after a copy to another drive: the originals that must still be deleted.
+    #[serde(default)]
+    pub leftover: Option<Box<Layout>>,
+    /// Teal paused the torrent for a move, not the user.
+    #[serde(default)]
+    pub resume: bool,
+}
+
+/// Where the files of a torrent are while it is unfinished.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Temp {
+    #[default]
+    AsInSettings,
+    /// In their final folder.
+    Off,
+    At(PathBuf),
 }
 
 impl Layout {
+    /// The folder that has the files now.
+    pub fn place(&self) -> &Path {
+        self.temp.as_deref().unwrap_or(&self.root)
+    }
+
+    /// Takes over where the files are, and their names.
+    pub fn take_place(&mut self, from: Layout) {
+        (self.title, self.root, self.temp) = (from.title, from.root, from.temp);
+        self.paths = from.paths;
+        (self.going, self.leftover) = (None, None);
+    }
+
+    /// The chosen download folder, and the name of the torrent's own folder in it.
+    pub fn dir(&self) -> (&Path, Option<&str>) {
+        let own = self.root.file_name().and_then(|n| n.to_str());
+        let single = self.paths.len() == 1 && self.paths[0] == self.title;
+        match (own, self.root.parent()) {
+            (Some(own), Some(parent)) if own == self.title && !single => (parent, Some(own)),
+            _ => (&self.root, None),
+        }
+    }
+
     /// Pieces can span two files, so parts of an unwanted file may still arrive.
     /// They go into a neutral file that can't be opened by accident.
-    fn on_disk(&self, id: usize) -> String {
+    pub fn on_disk(&self, id: usize) -> String {
         if self.wanted.contains(&id) {
             self.paths[id].clone()
         } else {
@@ -74,6 +123,11 @@ impl Layouts {
 
     pub fn get(&self, info_hash: &str) -> Option<Layout> {
         self.map.lock().unwrap().get(info_hash).cloned()
+    }
+
+    pub fn all(&self) -> Vec<(String, Layout)> {
+        let map = self.map.lock().unwrap();
+        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
     fn name(&self, info_hash: &str, id: usize) -> Option<PathBuf> {
@@ -154,9 +208,9 @@ fn move_files(old: &Layout, new: &Layout) -> Result<()> {
         .filter(|(from, to)| from != to)
         .collect();
     for (done, (from, to)) in moves.iter().enumerate() {
-        if let Err(e) = move_file(&old.root, from, to) {
+        if let Err(e) = move_file(old.place(), from, to) {
             for (from, to) in moves[..done].iter().rev() {
-                let _ = move_file(&old.root, to, from);
+                let _ = move_file(old.place(), to, from);
             }
             return Err(e);
         }
@@ -164,7 +218,7 @@ fn move_files(old: &Layout, new: &Layout) -> Result<()> {
     for (from, _) in &moves {
         for folder in Path::new(from).ancestors().skip(1) {
             // Only removes empty folders.
-            if folder == Path::new("") || std::fs::remove_dir(old.root.join(folder)).is_err() {
+            if folder == Path::new("") || std::fs::remove_dir(old.place().join(folder)).is_err() {
                 break;
             }
         }
@@ -172,13 +226,31 @@ fn move_files(old: &Layout, new: &Layout) -> Result<()> {
     Ok(())
 }
 
+/// Removes the folders of a layout that are empty now. The chosen download folder stays.
+pub fn clean_folders(layout: &Layout) {
+    let names: Vec<PathBuf> = (0..layout.paths.len())
+        .map(|id| layout.on_disk(id).into())
+        .collect();
+    let folders: BTreeSet<&Path> = names
+        .iter()
+        .flat_map(|n| n.ancestors().skip(1))
+        .filter(|p| *p != Path::new(""))
+        .collect();
+    for folder in folders.into_iter().rev() {
+        let _ = std::fs::remove_dir(layout.place().join(folder));
+    }
+    if layout.temp.is_some() || layout.dir().1.is_some() {
+        let _ = std::fs::remove_dir(layout.place());
+    }
+}
+
 /// Finishes a move that was interrupted, for example by a power cut.
 fn repair(layout: &Layout) -> Result<()> {
     for id in &layout.wanted {
         let (part, real) = (skipped(*id), &layout.paths[*id]);
-        let missing = std::fs::symlink_metadata(layout.root.join(real)).is_err();
-        if missing && layout.root.join(&part).is_file() {
-            move_file(&layout.root, &part, real)?;
+        let missing = std::fs::symlink_metadata(layout.place().join(real)).is_err();
+        if missing && layout.place().join(&part).is_file() {
+            move_file(layout.place(), &part, real)?;
         }
     }
     Ok(())
@@ -208,7 +280,8 @@ impl StorageFactory for SafeStorageFactory {
     type Storage = SafeStorage;
 
     fn create(&self, shared: &ManagedTorrentShared, meta: &TorrentMetadata) -> Result<SafeStorage> {
-        let names = match self.0.get(&shared.info_hash.as_string()) {
+        let layout = self.0.get(&shared.info_hash.as_string());
+        let names = match &layout {
             Some(l) => {
                 ensure!(
                     l.paths.len() == meta.file_infos.len(),
@@ -233,7 +306,12 @@ impl StorageFactory for SafeStorageFactory {
                 .map(|(n, _)| n.as_str()),
         )?;
         Ok(SafeStorage {
-            inner: Box::new(FilesystemStorageFactory::default().create(shared, meta)?),
+            inner: Box::new(
+                FilesystemStorageFactory {
+                    root: layout.as_ref().map(|l| l.place().to_owned()),
+                }
+                .create(shared, meta)?,
+            ),
             layouts: self.0.clone(),
             info_hash: shared.info_hash.as_string(),
             originals: meta
@@ -255,7 +333,7 @@ impl StorageFactory for SafeStorageFactory {
 }
 
 /// A link inside the download folder could lead writes somewhere else.
-fn refuse_links(root: &Path, name: &Path) -> Result<()> {
+pub fn refuse_links(root: &Path, name: &Path) -> Result<()> {
     let mut path = root.to_owned();
     for part in name.components() {
         path.push(part);
@@ -282,7 +360,7 @@ impl TorrentStorage for SafeStorage {
                     layout.moving = false;
                     self.layouts.set(&self.info_hash, Some(layout.clone()))?;
                 }
-                Some(layout.root)
+                Some(layout.place().to_owned())
             }
             None => None,
         };
@@ -311,24 +389,22 @@ impl TorrentStorage for SafeStorage {
     }
 
     fn remove_file(&self, id: usize, _original: &Path) -> Result<()> {
-        self.inner.remove_file(id, &self.name(id))
+        match self.layouts.get(&self.info_hash) {
+            Some(layout) => Ok(std::fs::remove_file(
+                layout.place().join(layout.on_disk(id)),
+            )?),
+            None => self.inner.remove_file(id, &self.name(id)),
+        }
     }
 
     fn remove_directory_if_empty(&self, path: &Path) -> Result<()> {
         // The library asks about the original folders first and the root last.
-        if path != Path::new("") || self.originals.len() < 2 {
-            return Ok(());
+        if path == Path::new("")
+            && let Some(layout) = self.layouts.get(&self.info_hash)
+        {
+            clean_folders(&layout);
         }
-        let names: Vec<PathBuf> = (0..self.originals.len()).map(|id| self.name(id)).collect();
-        let folders: BTreeSet<&Path> = names
-            .iter()
-            .flat_map(|n| n.ancestors().skip(1))
-            .filter(|p| *p != Path::new(""))
-            .collect();
-        for folder in folders.into_iter().rev() {
-            let _ = self.inner.remove_directory_if_empty(folder);
-        }
-        self.inner.remove_directory_if_empty(path)
+        Ok(())
     }
 
     fn take(&self) -> Result<Box<dyn TorrentStorage>> {

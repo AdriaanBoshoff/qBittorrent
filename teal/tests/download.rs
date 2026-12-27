@@ -775,3 +775,107 @@ fn sharing_ends_at_the_chosen_ratio() {
     engine.send(Command::Resume(id));
     wait_for(&engine, Status::Seeding);
 }
+
+#[test]
+fn files_move_and_get_other_names_during_a_download() {
+    move_and_rename(false);
+}
+
+#[test]
+fn files_move_between_drives_during_a_download() {
+    move_and_rename(true);
+}
+
+fn move_and_rename(always_copy: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source\\Pack");
+    std::fs::create_dir_all(source.join("sub")).unwrap();
+    let parts = [content(21, 6_000_000), content(22, 1_500_000)];
+    std::fs::write(source.join("a.bin"), &parts[0]).unwrap();
+    std::fs::write(source.join("sub\\b.bin"), &parts[1]).unwrap();
+    let seeder = seed(&source);
+    let data = temp.path().join("data");
+    let mut settings = Settings {
+        download_dir: temp.path().join("Downloads"),
+        down_limit: 700,
+        discovery: false,
+        first_peers: vec![seeder.address],
+        always_copy,
+        ..Default::default()
+    };
+    let engine = start(&data, settings.clone());
+    engine.send(Command::ReviewMagnet(seeder.magnet.clone()));
+    let review = reviewed(&engine).unwrap();
+    engine.send(Command::Add(Box::new(NewTorrent {
+        download_dir: settings.download_dir.clone(),
+        folder: review.folder.clone(),
+        paths: review.files.iter().map(|f| f.path.clone()).collect(),
+        wanted: vec![0, 1],
+        reuse_files: false,
+        review,
+    })));
+    added(&engine).unwrap();
+    let running = |engine: &Engine, what: &str, check: &dyn Fn(&Torrent) -> bool| {
+        wait(what, || {
+            while let Ok(event) = engine.events.try_recv() {
+                if let Event::Problem(p) = event {
+                    panic!("{what}: {p}");
+                }
+            }
+            let t = engine.snapshot().torrents.pop()?;
+            assert_ne!(t.status, Status::Error, "{:?}", t.error);
+            (t.moving.is_none() && check(&t)).then_some(t)
+        })
+    };
+    let t = running(&engine, "some data", &|t| t.have > 500_000);
+    assert_eq!(t.folder, settings.download_dir.join("Pack"));
+
+    // The temporary folder is chosen halfway.
+    let unfinished = temp.path().join("Unfinished");
+    settings.temp_dir = Some(unfinished.clone());
+    engine.send(Command::Apply(settings.clone()));
+    let t = running(&engine, "the first move", &|t| {
+        t.folder.starts_with(&unfinished) && t.status == Status::Downloading
+    });
+    assert!(t.folder.join("a.bin").exists() && t.have < t.size);
+    assert!(!settings.download_dir.join("Pack").exists());
+    assert_eq!(t.later, Some(settings.download_dir.join("Pack")));
+
+    let row = |name: &str| t.files.iter().position(|f| f.path.ends_with(name)).unwrap();
+    for (files, part, name) in [
+        (vec![row("b.bin")], Some(0), "extra"),
+        (vec![row("a.bin")], Some(0), "better.bin"),
+        (vec![0, 1], None, "Renamed"),
+    ] {
+        engine.send(Command::Rename {
+            id: t.id.clone(),
+            files,
+            part,
+            name: name.into(),
+        });
+    }
+    let t = running(&engine, "the new names", &|t| t.name == "Renamed");
+    assert!(t.folder.join("better.bin").exists() && t.folder.join("extra\\b.bin").exists());
+    assert!(t.have < t.size, "it finished too early to test anything");
+    settings.down_limit = 0;
+    engine.send(Command::Apply(settings.clone()));
+    let done = settings.download_dir.join("Renamed");
+    let t = running(&engine, "the last move", &|t| {
+        t.folder == done && t.status == Status::Seeding
+    });
+    assert_eq!((t.later, t.settled), (None, true));
+    assert!(std::fs::read(done.join("better.bin")).unwrap() == parts[0]);
+    assert!(std::fs::read(done.join("extra\\b.bin")).unwrap() == parts[1]);
+    assert_eq!(std::fs::read_dir(&unfinished).unwrap().count(), 0);
+    drop(engine);
+    let engine = start(&data, settings.clone());
+    let t = running(&engine, "the restart", &|t| t.status == Status::Seeding);
+    assert!(t.folder == done && t.have == t.size);
+
+    // Everything still belongs to the torrent.
+    engine.send(Command::Remove {
+        id: t.id,
+        delete_files: true,
+    });
+    wait("the files to go", || (!done.exists()).then_some(()));
+}

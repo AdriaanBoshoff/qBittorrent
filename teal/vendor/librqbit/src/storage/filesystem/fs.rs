@@ -16,8 +16,11 @@ use crate::storage::{StorageFactory, TorrentStorage};
 
 use super::opened_file::OpenedFile;
 
-#[derive(Default, Clone, Copy)]
-pub struct FilesystemStorageFactory {}
+#[derive(Default, Clone)]
+pub struct FilesystemStorageFactory {
+    /// Teal: used instead of the output folder of the torrent.
+    pub root: Option<PathBuf>,
+}
 
 impl StorageFactory for FilesystemStorageFactory {
     type Storage = FilesystemStorage;
@@ -28,13 +31,14 @@ impl StorageFactory for FilesystemStorageFactory {
         _metadata: &TorrentMetadata,
     ) -> anyhow::Result<FilesystemStorage> {
         Ok(FilesystemStorage {
-            output_folder: shared.options.output_folder.clone(),
+            output_folder: (self.root.clone())
+                .unwrap_or_else(|| shared.options.output_folder.clone()),
             opened_files: Default::default(),
         })
     }
 
     fn clone_box(&self) -> crate::storage::BoxStorageFactory {
-        self.boxed()
+        self.clone().boxed()
     }
 }
 

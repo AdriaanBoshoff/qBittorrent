@@ -472,6 +472,20 @@ impl ManagedTorrent {
         )
     }
 
+    /// Teal: opens the files again, after they moved to another drive.
+    pub fn reopen_files(&self) -> anyhow::Result<()> {
+        self.with_state_mut(|s| match s {
+            ManagedTorrentState::Paused(p) => {
+                let shared = p.shared.clone();
+                p.files = shared
+                    .storage_factory
+                    .create_and_init(&shared, &p.metadata)?;
+                Ok(())
+            }
+            _ => bail!("the torrent is not paused"),
+        })
+    }
+
     /// Teal: see `SessionOptions::blocked`.
     pub fn disconnect_blocked(&self) {
         if let Some(live) = self.live() {

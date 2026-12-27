@@ -5,9 +5,10 @@ use crate::{
     blocks::Blocks,
     geo::{Details, Geo, GeoState},
     history::{self, History},
+    moving::{self, Progress},
     safety::{self, Review},
     settings::{self, Settings, Sharing},
-    storage::{Layout, Layouts, Ratio, SafeStorageFactory},
+    storage::{Layout, Layouts, Ratio, SafeStorageFactory, Temp},
     stream,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -22,7 +23,7 @@ use std::{
     net::{Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, atomic::Ordering, mpsc},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -68,6 +69,15 @@ pub enum Command {
         requests: stream::Requests,
     },
     SetRatio(String, Ratio),
+    /// Where the torrent is while it is unfinished.
+    SetTemp(String, Temp),
+    /// Gives a file or folder another name, see `moving::with_name`.
+    Rename {
+        id: String,
+        files: Vec<usize>,
+        part: Option<usize>,
+        name: String,
+    },
     /// Asks the trackers of a torrent for peers again.
     Reannounce(String),
     /// Checks all files of a torrent again.
@@ -103,6 +113,14 @@ pub struct FileRow {
     pub padding: bool,
 }
 
+/// Files on their way to another drive.
+#[derive(Clone, Debug)]
+pub struct Moving {
+    pub to: PathBuf,
+    pub done: u64,
+    pub total: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Torrent {
     pub id: String,
@@ -125,7 +143,16 @@ pub struct Torrent {
     pub connecting: usize,
     pub trackers: Vec<Tracker>,
     pub private: bool,
+    /// Where the files are now.
     pub folder: PathBuf,
+    /// Where they go when the torrent is complete, if that is not `folder`.
+    pub later: Option<PathBuf>,
+    /// The name of the torrent's own folder.
+    pub own_folder: Option<String>,
+    pub temp_choice: Temp,
+    /// It was complete before, so the temporary folder is not used any more.
+    pub settled: bool,
+    pub moving: Option<Moving>,
     pub files: Arc<Vec<FileRow>>,
     pub file_have: Vec<u64>,
     pub history: Arc<History>,
@@ -529,6 +556,7 @@ async fn run(
     loop {
         out.health(Health::Starting);
         totals.new_session();
+        moving::recover(&layouts);
         let session = open_session(&data_dir, &settings, layouts.clone(), blocks.clone());
         let session = match session.await {
             Ok(session) => session,
@@ -565,7 +593,8 @@ async fn run(
             out: out.clone(),
             review: None,
             files: HashMap::new(),
-
+            moves: HashMap::new(),
+            failed: HashSet::new(),
             watched: watched.clone(),
             traffic: HashMap::new(),
         };
@@ -604,6 +633,7 @@ async fn run(
                             } else {
                                 new.sharing
                             },
+                            temp_dir: new.temp_dir.clone(),
                             stop_at_ratio: new.stop_at_ratio,
                             ratio: new.ratio,
                             ip_details: new.ip_details,
@@ -619,6 +649,7 @@ async fn run(
                         worker.session.ratelimits.set_download_bps(l.download_bps);
                         worker.session.ratelimits.set_upload_bps(l.upload_bps);
                         worker.settings = new;
+                        worker.failed.clear();
                     }
                     Some(Command::Watch(id)) => {
                         if watched != id {
@@ -636,6 +667,7 @@ async fn run(
             }
         };
         worker.cancel_review();
+        worker.stop_moves().await;
         worker.refresh(&mut totals, &geo, false).await;
         totals.save(&data_dir);
         totals.save_history(&data_dir);
@@ -653,10 +685,29 @@ struct Worker {
     out: Output,
     review: Option<JoinHandle<()>>,
     files: HashMap<String, Arc<Vec<FileRow>>>,
+    moves: HashMap<String, Move>,
+    /// Torrents that could not be moved. Teal tries again after a change.
+    failed: HashSet<String>,
 
     watched: Option<String>,
     /// Bytes received and sent per peer at the last tick, and the speeds since the one before.
     traffic: HashMap<SocketAddr, Traffic>,
+}
+
+/// A copy to another drive. The torrent is paused meanwhile.
+struct Move {
+    task: JoinHandle<Result<()>>,
+    progress: Arc<Progress>,
+    to: PathBuf,
+    /// Go on with the torrent afterwards.
+    resume: bool,
+}
+
+/// The folder of one torrent in the temporary folder. The number keeps two torrents with
+/// the same name apart.
+fn temp_folder(temp: &Path, title: &str, id: &str) -> PathBuf {
+    let title: String = title.chars().take(100).collect();
+    temp.join(format!("{} ({})", title.trim_end(), &id[..8.min(id.len())]))
 }
 
 #[derive(Clone, Copy)]
@@ -725,6 +776,13 @@ impl Worker {
                 self.out.event(Event::Added(result.map_err(explain)));
                 Ok(())
             }
+            Command::Pause(id) if self.moves.contains_key(&id) => self.resume_later(&id, false),
+            Command::Resume(id) if self.moves.contains_key(&id) => self.resume_later(&id, true),
+            Command::Recheck(id) | Command::Select { id, .. } | Command::Rename { id, .. }
+                if self.moves.contains_key(&id) =>
+            {
+                Err(anyhow::anyhow!("Wait until Teal has moved the files."))
+            }
             Command::Pause(id) => match self.find(&id) {
                 Ok(t) => self.session.pause(&t).await,
                 Err(e) => Err(e),
@@ -737,6 +795,16 @@ impl Worker {
                 Err(e) => Err(e),
             },
             Command::SetRatio(id, ratio) => self.layouts.change(&id, |l| l.ratio = ratio),
+            Command::SetTemp(id, temp) => {
+                self.failed.remove(&id);
+                self.layouts.change(&id, |l| l.temp_choice = temp)
+            }
+            Command::Rename {
+                id,
+                files,
+                part,
+                name,
+            } => self.rename(&id, &files, part, &name),
             Command::Reannounce(id) => self.find(&id).map(|t| t.shared().board.ask_again()),
             Command::Recheck(id) => self.find(&id).and_then(|t| self.session.recheck(&t)),
             Command::Select { id, files, on } => self.select(&id, &files, on).await,
@@ -747,6 +815,141 @@ impl Worker {
         if let Err(e) = result {
             self.out.event(Event::Problem(explain(e)));
         }
+    }
+
+    fn rename(&mut self, id: &str, files: &[usize], part: Option<usize>, name: &str) -> Result<()> {
+        let state = self.find(id)?.stats().state;
+        ensure!(
+            !matches!(state, TorrentStatsState::Initializing { .. }),
+            "Wait until Teal has checked the files."
+        );
+        let layout = self.layouts.get(id);
+        let layout = layout.context("The files of this torrent can't be renamed.")?;
+        let new = moving::with_name(&layout, files, part, name)?;
+        let done = tokio::task::block_in_place(|| moving::rename(&self.layouts, id, new))?;
+        self.files.remove(id);
+        ensure!(done, "This folder is a link to another drive.");
+        Ok(())
+    }
+
+    fn resume_later(&mut self, id: &str, resume: bool) -> Result<()> {
+        if let Some(m) = self.moves.get_mut(id) {
+            m.resume = resume;
+        }
+        self.layouts.change(id, |l| l.resume = resume)
+    }
+
+    /// Stops copies. They start again when the torrent is back.
+    async fn stop_moves(&mut self) {
+        for m in self.moves.values() {
+            m.progress.stop.store(true, Ordering::Relaxed);
+        }
+        for (id, m) in self.moves.drain() {
+            if matches!(m.task.await, Ok(Ok(()))) {
+                let _ = moving::go_back(&self.layouts, &id);
+            }
+        }
+    }
+
+    /// Where the files of an unfinished torrent belong, if that is not their final folder.
+    fn temp(&self, layout: &Layout, id: &str) -> Option<PathBuf> {
+        let folder = match &layout.temp_choice {
+            Temp::AsInSettings => self.settings.temp_dir.as_ref()?,
+            Temp::Off => return None,
+            Temp::At(folder) => folder,
+        };
+        match &layout.temp {
+            Some(now) if now.parent() == Some(folder) => Some(now.clone()),
+            _ => Some(temp_folder(folder, &layout.title, id)),
+        }
+    }
+
+    /// Moves the files of a torrent to where they belong now.
+    async fn tend(&mut self, t: &Arc<ManagedTorrent>, id: &str) -> Result<()> {
+        if let Some(m) = self.moves.get(id) {
+            if !m.task.is_finished() {
+                return Ok(());
+            }
+            let m = self.moves.remove(id).context("no move")?;
+            let result = m.task.await.context("Moving the files failed")?;
+            if let Err(e) = result {
+                self.failed.insert(id.to_owned());
+                return Err(e.context("The files could not be moved"));
+            }
+            if let Err(e) = t.reopen_files() {
+                self.failed.insert(id.to_owned());
+                moving::go_back(&self.layouts, id)?;
+                return Err(e.context("The files could not be moved"));
+            }
+            tokio::task::block_in_place(|| moving::forget_old(&self.layouts, id))?;
+        }
+        let stats = t.stats();
+        let live = match stats.state {
+            TorrentStatsState::Live => true,
+            TorrentStatsState::Paused => false,
+            _ => return Ok(()),
+        };
+        let Some(layout) = self.layouts.get(id) else {
+            return Ok(());
+        };
+        if stats.finished && !layout.settled {
+            self.layouts.change(id, |l| l.settled = true)?;
+        }
+        let temp = if stats.finished || layout.settled {
+            None
+        } else {
+            self.temp(&layout, id)
+        };
+        if temp != layout.temp && !self.failed.contains(id) {
+            let resume = layout.resume || live;
+            let new = Layout { temp, ..layout };
+            let started = self.start_move(t, id, new, live, resume).await;
+            if started.is_err() {
+                self.failed.insert(id.to_owned());
+            }
+            return started.context("The files could not be moved");
+        }
+        if layout.resume {
+            self.layouts.change(id, |l| l.resume = false)?;
+            if !live {
+                self.session.unpause(t).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn start_move(
+        &mut self,
+        t: &Arc<ManagedTorrent>,
+        id: &str,
+        new: Layout,
+        live: bool,
+        resume: bool,
+    ) -> Result<()> {
+        // Left over from an earlier move, because another program used a file.
+        tokio::task::block_in_place(|| moving::forget_old(&self.layouts, id))?;
+        let to = new.place().to_owned();
+        if !self.settings.always_copy
+            && tokio::task::block_in_place(|| moving::rename(&self.layouts, id, new.clone()))?
+        {
+            return Ok(());
+        }
+        self.layouts.change(id, |l| l.resume = resume)?;
+        if live {
+            self.session.pause(t).await?;
+        }
+        let progress = Arc::new(Progress::default());
+        let (layouts, shared) = (self.layouts.clone(), progress.clone());
+        let name = id.to_owned();
+        let task = tokio::task::spawn_blocking(move || moving::copy(&layouts, &name, new, &shared));
+        let new = Move {
+            task,
+            progress,
+            to,
+            resume,
+        };
+        self.moves.insert(id.to_owned(), new);
+        Ok(())
     }
 
     fn ratio_limit(&self, rule: Ratio) -> Option<f32> {
@@ -833,7 +1036,7 @@ impl Worker {
 
     async fn add(&mut self, new: NewTorrent) -> Result<String> {
         let review = self.not_added_yet(new.review)?;
-        let layout = plan(
+        let mut layout = plan(
             &review,
             &new.download_dir,
             new.folder,
@@ -851,6 +1054,11 @@ impl Worker {
             }
         }
         let id = review.info_hash;
+        // Files that are there already are used where they are.
+        layout.settled = new.reuse_files;
+        if !new.reuse_files {
+            layout.temp = self.temp(&layout, &id);
+        }
         let options = AddTorrentOptions {
             only_files: Some(layout.wanted.clone()),
             overwrite: new.reuse_files,
@@ -945,6 +1153,12 @@ impl Worker {
 
     async fn remove(&mut self, id: &str, delete_files: bool, totals: &mut Totals) -> Result<()> {
         let torrent = self.find(id)?;
+        if let Some(m) = self.moves.remove(id) {
+            m.progress.stop.store(true, Ordering::Relaxed);
+            if matches!(m.task.await, Ok(Ok(()))) {
+                moving::go_back(&self.layouts, id)?;
+            }
+        }
         let result = self
             .session
             .delete(TorrentIdOrHash::Id(torrent.id()), delete_files)
@@ -991,6 +1205,23 @@ impl Worker {
                     Err(e) => self.out.event(Event::Problem(explain(e))),
                 }
             }
+            if record && let Err(e) = self.tend(&t, &id).await {
+                self.out.event(Event::Problem(explain(e)));
+            }
+            let moving = self.moves.get(&id).map(|m| {
+                if m.resume {
+                    status = match stats.finished {
+                        true => Status::Seeding,
+                        false => Status::Downloading,
+                    };
+                }
+                Moving {
+                    to: m.to.clone(),
+                    done: m.progress.done.load(Ordering::Relaxed),
+                    total: m.progress.total.load(Ordering::Relaxed),
+                }
+            });
+            let layout = self.layouts.get(&id);
             if self.watched.as_ref() == Some(&id) {
                 peers_now = self.peers(&t, geo);
             }
@@ -1017,6 +1248,21 @@ impl Worker {
             rows.push((
                 t.id(),
                 Torrent {
+                    folder: layout
+                        .as_ref()
+                        .map_or(t.output_folder(), |l| l.place())
+                        .to_owned(),
+                    later: layout
+                        .as_ref()
+                        .filter(|l| l.temp.is_some())
+                        .map(|l| l.root.clone()),
+                    own_folder: layout.as_ref().and_then(|l| l.dir().1.map(str::to_owned)),
+                    temp_choice: layout
+                        .as_ref()
+                        .map(|l| l.temp_choice.clone())
+                        .unwrap_or_default(),
+                    settled: layout.as_ref().is_none_or(|l| l.settled),
+                    moving,
                     name: layout
                         .map(|l| l.title)
                         .unwrap_or_else(|| safety::clean(&t.name().unwrap_or_else(|| id.clone()))),
@@ -1038,7 +1284,6 @@ impl Worker {
                     connecting,
                     trackers: t.shared().board.rows().into_iter().map(tracker).collect(),
                     private: t.with_metadata(|m| m.info.info().private).unwrap_or(false),
-                    folder: t.output_folder().to_owned(),
                     files,
                     file_have: stats.file_progress,
                     history: history.clone(),

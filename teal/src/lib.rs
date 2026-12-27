@@ -5,6 +5,7 @@ pub mod blocks;
 pub mod engine;
 pub mod geo;
 pub mod history;
+pub mod moving;
 pub mod safety;
 pub mod settings;
 pub mod storage;

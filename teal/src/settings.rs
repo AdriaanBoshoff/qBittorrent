@@ -20,6 +20,8 @@ pub enum Sharing {
 #[serde(default)]
 pub struct Settings {
     pub download_dir: PathBuf,
+    /// Unfinished torrents stay in this folder, and move when they are complete.
+    pub temp_dir: Option<PathBuf>,
     /// In KB/s. Zero means no limit.
     pub down_limit: u32,
     pub up_limit: u32,
@@ -41,6 +43,9 @@ pub struct Settings {
     /// Peers to try first. Only used by tests.
     #[serde(skip)]
     pub first_peers: Vec<SocketAddr>,
+    /// Moves files as if every folder was on another drive. Only used by tests.
+    #[serde(skip)]
+    pub always_copy: bool,
 }
 
 impl Default for Settings {
@@ -50,6 +55,7 @@ impl Default for Settings {
             .unwrap_or_else(|| PathBuf::from("."));
         Self {
             download_dir: downloads.join("Torrents"),
+            temp_dir: None,
             down_limit: 0,
             up_limit: 0,
             discovery: true,
@@ -62,6 +68,7 @@ impl Default for Settings {
             ip_details: false,
             close_to_tray: true,
             first_peers: Vec::new(),
+            always_copy: false,
         }
     }
 }

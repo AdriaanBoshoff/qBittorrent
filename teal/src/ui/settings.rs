@@ -40,6 +40,8 @@ pub struct SettingsDialog {
     draft: Settings,
     before: Settings,
     download_dir: String,
+    temp_dir: String,
+    use_temp: bool,
     startup: bool,
     startup_before: bool,
     error: Option<String>,
@@ -71,6 +73,13 @@ impl SettingsDialog {
             draft: settings.clone(),
             before: settings.clone(),
             download_dir: settings.download_dir.display().to_string(),
+            temp_dir: settings
+                .temp_dir
+                .clone()
+                .unwrap_or_else(|| settings.download_dir.join("Unfinished"))
+                .display()
+                .to_string(),
+            use_temp: settings.temp_dir.is_some(),
             startup,
             startup_before: startup,
             error: None,
@@ -84,6 +93,11 @@ impl SettingsDialog {
         self.draft != self.before
             || self.startup != self.startup_before
             || Path::new(&self.download_dir) != self.before.download_dir
+            || self.temp() != self.before.temp_dir
+    }
+
+    fn temp(&self) -> Option<PathBuf> {
+        self.use_temp.then(|| self.temp_dir.trim().into())
     }
 
     pub fn show(&mut self, ui: &mut Ui, file: &Path) -> Outcome {
@@ -147,11 +161,13 @@ impl SettingsDialog {
 
     fn save(&mut self, file: &Path) -> Result<(), String> {
         let folder = PathBuf::from(self.download_dir.trim());
-        if !folder.is_absolute() {
+        let temp = self.temp();
+        if !folder.is_absolute() || temp.as_ref().is_some_and(|t| !t.is_absolute()) {
             self.page = Page::General;
             return Err("Choose a full folder path, such as D:\\Downloads.".into());
         }
         self.draft.download_dir = folder;
+        self.draft.temp_dir = temp;
         if self.startup != self.startup_before {
             std::env::current_exe()
                 .map_err(anyhow::Error::from)
@@ -165,6 +181,22 @@ impl SettingsDialog {
     fn general(&mut self, ui: &mut Ui) {
         ui.label("Save downloads in");
         folder(ui, &mut self.download_dir);
+        ui.add_space(4.0);
+        checkbox(
+            ui,
+            &mut self.use_temp,
+            false,
+            "Keep unfinished downloads in another folder",
+        );
+        if self.use_temp {
+            folder(ui, &mut self.temp_dir);
+        }
+        note(
+            ui,
+            "Teal moves a torrent to the download folder when it is complete. A change also \
+             works for torrents that are downloading now. Right-click a torrent to choose \
+             another folder for it.",
+        );
         heading(ui, "Window");
         checkbox(
             ui,
