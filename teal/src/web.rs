@@ -251,6 +251,22 @@ pub struct Answer {
     pub problems: Vec<(u64, String)>,
 }
 
+/// A folder of the computer that Teal runs on, for the folder browser.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Folders {
+    /// Empty for the list of drives.
+    pub path: String,
+    /// The folder above this one.
+    pub up: Option<String>,
+    pub folders: Vec<Folder>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Folder {
+    pub name: String,
+    pub path: String,
+}
+
 /// A torrent that was looked at before, with the choices from the add dialog.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Chosen {

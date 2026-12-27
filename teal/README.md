@@ -56,9 +56,9 @@ rustup target add x86_64-unknown-linux-musl
 sh package-server.sh
 ```
 
-In a browser, these parts are missing: the player, opening folders, and choosing a folder from a
-list. Type the folder instead. Phones get a simple page, unless you choose otherwise while signing
-in.
+In a browser, these parts are missing: the player and opening folders. Browse shows the folders of
+the computer that Teal runs on, to admins only. Phones get a simple page, unless you
+choose otherwise while signing in.
 
 ## Make it yours
 

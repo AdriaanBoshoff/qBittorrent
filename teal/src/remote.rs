@@ -6,7 +6,7 @@ use crate::{
     blocks::{List, Range, Rule, range_name},
     history::now,
     settings::Settings,
-    web::{Answer, Ask, BlockChange, BlocksView, Chosen, Host, Status as PanelStatus},
+    web::{Answer, Ask, BlockChange, BlocksView, Chosen, Folders, Host, Status as PanelStatus},
 };
 use anyhow::{Result, ensure};
 use eframe::egui::{Context, DroppedFileHandle};
@@ -62,6 +62,34 @@ fn ask<T: serde::de::DeserializeOwned>(
                 .unwrap_or_else(|| "That did not work.".into())),
         });
     });
+}
+
+type Listing = Receiver<Result<Folders, String>>;
+
+fn listing(ctx: &Context, path: &str, body: Option<Vec<u8>>) -> Listing {
+    let (tell, answer) = mpsc::channel();
+    let ctx = ctx.clone();
+    ask(path, body, move |found| {
+        let _ = tell.send(found);
+        ctx.request_repaint();
+    });
+    answer
+}
+
+/// The folders of the computer that Teal runs on.
+pub fn folders(ctx: &Context, path: &str, nearest: bool) -> Listing {
+    let nearest = if nearest { "true" } else { "false" };
+    let query = serde_urlencoded::to_string([("path", path), ("nearest", nearest)]);
+    listing(
+        ctx,
+        &format!("api/folders?{}", query.unwrap_or_default()),
+        None,
+    )
+}
+
+pub fn create_folder(ctx: &Context, path: &str, name: &str) -> Listing {
+    let body = serde_json::json!({ "path": path, "name": name });
+    listing(ctx, "api/folders", Some(body.to_string().into_bytes()))
 }
 
 /// Lets the user choose a file on their own device.

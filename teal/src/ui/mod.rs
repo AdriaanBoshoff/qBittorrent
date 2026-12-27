@@ -5,6 +5,7 @@ pub mod blocked;
 #[cfg(feature = "window")]
 mod desktop;
 mod files;
+mod folders;
 #[cfg(feature = "window")]
 pub mod icon;
 pub mod parts;
@@ -1044,6 +1045,8 @@ impl App {
                 let edit = field(ui, name, before, ui.available_width() - 24.0);
                 if ui.ctx().memory(|m| m.focused().is_none()) && !edit.lost_focus() {
                     edit.request_focus();
+                    // The field takes letters from the next picture on, so that comes at once.
+                    ui.ctx().request_repaint();
                 }
                 let problem = safety::check_name(name.trim()).err();
                 if let Some(problem) = &problem {
@@ -1076,12 +1079,7 @@ impl App {
                 ui.set_width(460.0);
                 ui.heading("Temporary folder");
                 ui.label(dim("A folder on the computer that Teal runs on."));
-                field(
-                    ui,
-                    folder,
-                    crate::model::EXAMPLE_FOLDER,
-                    ui.available_width() - 24.0,
-                );
+                folders::folder(ui, folder);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let path = PathBuf::from(folder.trim());

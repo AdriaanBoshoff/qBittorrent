@@ -7,6 +7,7 @@ use crate::{
     activity::activity,
     blocks::{self, Blocks},
     engine::Link,
+    folders,
     history::now,
     model::{
         Command, EXAMPLE_FOLDER, FileRow, Health, NewTorrent, Priority, Snapshot,
@@ -507,6 +508,7 @@ fn router(shared: Arc<Shared>) -> Router {
         )
         .route("/api/full", get(full))
         .route("/api/command", post(command))
+        .route("/api/folders", get(folders).post(create_folder))
         .route("/api/full-review", post(full_review))
         .route("/api/full-add", post(full_add))
         .route(
@@ -973,6 +975,48 @@ async fn command(
         .map_err(text)?,
     }
     Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct Place {
+    path: String,
+    #[serde(default)]
+    nearest: bool,
+}
+
+/// Drives can be slow to answer, so this must not hold up the others.
+async fn on_disk(
+    work: impl FnOnce() -> Result<Folders> + Send + 'static,
+) -> Result<Json<Folders>, Refused> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok(found)) => Ok(Json(found)),
+        Ok(Err(e)) => Err(wrong(safety::clean(&format!("{e:#}")))),
+        Err(_) => Err(wrong("The folder could not be opened.")),
+    }
+}
+
+async fn folders(
+    State(app): App,
+    headers: HeaderMap,
+    Query(place): Query<Place>,
+) -> Result<Json<Folders>, Refused> {
+    app.admin(&headers)?;
+    on_disk(move || folders::list(&place.path, place.nearest)).await
+}
+
+#[derive(Deserialize)]
+struct NewFolder {
+    path: String,
+    name: String,
+}
+
+async fn create_folder(
+    State(app): App,
+    headers: HeaderMap,
+    Json(new): Json<NewFolder>,
+) -> Result<Json<Folders>, Refused> {
+    app.admin(&headers)?;
+    on_disk(move || folders::create(&new.path, &new.name)).await
 }
 
 #[derive(Deserialize)]

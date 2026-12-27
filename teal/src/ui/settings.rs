@@ -1,6 +1,6 @@
 //! The settings dialog: categories on the left, the choices of one of them on the right.
 
-use super::{blocked::BlockedPage, parts::*, theme::*, web::WebPage};
+use super::{blocked::BlockedPage, folders::folder, parts::*, theme::*, web::WebPage};
 #[cfg(feature = "window")]
 use crate::autostart::Autostart;
 use crate::{
@@ -487,18 +487,4 @@ impl SettingsDialog {
         }
         self.blocked.show(ui, &self.blocks);
     }
-}
-
-/// A path that can be typed or chosen.
-pub fn folder(ui: &mut Ui, path: &mut String) {
-    ui.horizontal(|ui| {
-        let button = if cfg!(feature = "window") { 97.0 } else { 24.0 };
-        field(ui, path, EXAMPLE_FOLDER, ui.available_width() - button);
-        #[cfg(feature = "window")]
-        if secondary(ui, "Browse…", true).clicked()
-            && let Some(folder) = rfd::FileDialog::new().pick_folder()
-        {
-            *path = folder.display().to_string();
-        }
-    });
 }

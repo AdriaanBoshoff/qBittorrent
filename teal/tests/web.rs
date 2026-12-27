@@ -330,6 +330,31 @@ async fn gives_a_browser_the_full_interface() {
     })
     .await;
 
+    // Folders of this computer, only for admins.
+    let place = |path: &Path| {
+        let query = [("path", path.to_str().unwrap()), ("nearest", "true")];
+        let url = reqwest::Url::parse_with_params("http://x/api/folders", query).unwrap();
+        format!("/api/folders?{}", url.query().unwrap())
+    };
+    let refused = panel.send(&place(dir.path()), &guest, None).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let found = panel
+        .send(&place(&downloads.join("later")), &sam, None)
+        .await;
+    let found: Value = found.json().await.unwrap();
+    assert_eq!(found["path"], json!(downloads));
+    assert_eq!(found["folders"][0]["name"], "Trip");
+    let new = json!({ "path": downloads, "name": "Films" });
+    for (who, status) in [
+        (&guest, StatusCode::FORBIDDEN),
+        (&sam, StatusCode::OK),
+        (&sam, StatusCode::BAD_REQUEST),
+    ] {
+        let answer = panel.post("/api/folders", who, new.clone()).await;
+        assert_eq!(answer.status(), status);
+    }
+    assert!(downloads.join("Films").is_dir());
+
     // A block list from the user's own device. Its name can't lead anywhere.
     let list = b"Somebody:192.0.2.1-192.0.2.9\n".to_vec();
     for (name, who, status) in [
@@ -371,6 +396,7 @@ async fn keeps_strangers_out() {
         "/api/add",
         "/api/torrents/1/delete",
         "/api/command",
+        "/api/folders",
         "/api/full-review",
         "/api/full-add",
         "/api/blocklist?name=a",

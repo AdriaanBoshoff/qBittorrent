@@ -84,6 +84,7 @@ impl BanDialog {
         );
         if !std::mem::replace(&mut self.focused, true) {
             reason.request_focus();
+            ui.ctx().request_repaint();
         }
         ui.add_space(4.0);
         time_choice(ui, &mut self.time);

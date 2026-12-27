@@ -1,12 +1,13 @@
 //! The dialog for adding a torrent: choose files, rename them, pick a folder.
 
 use super::{
+    folders::folder,
     parts::*,
     theme::*,
     tree::{self, Row},
 };
 use crate::{
-    model::{EXAMPLE_FOLDER, NewTorrent, plan},
+    model::{NewTorrent, plan},
     safety::{self, Review},
 };
 use eframe::egui::{
@@ -86,6 +87,9 @@ fn ask(ui: &mut Ui, link: &mut String, error: Option<&str>) -> Action {
         let width = ui.available_width() - 99.0;
         let input = field(ui, link, "magnet:?xt=…", width);
         if link.is_empty() && error.is_none() {
+            if !input.has_focus() {
+                ui.ctx().request_repaint();
+            }
             input.request_focus();
         }
         let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -222,21 +226,9 @@ impl Draft {
         }
         ui.add_space(8.0);
         ui.label("Save in");
-        ui.horizontal(|ui| {
-            let width = ui.available_width() - if cfg!(feature = "window") { 97.0 } else { 24.0 };
-            if field(ui, &mut self.download_dir, EXAMPLE_FOLDER, width).changed() {
-                self.changed();
-            }
-            #[cfg(feature = "window")]
-            if secondary(ui, "Browse…", true).clicked()
-                && let Some(folder) = rfd::FileDialog::new()
-                    .set_directory(self.download_dir.trim())
-                    .pick_folder()
-            {
-                self.download_dir = folder.display().to_string();
-                self.changed();
-            }
-        });
+        if folder(ui, &mut self.download_dir) {
+            self.changed();
+        }
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -380,6 +372,7 @@ impl Draft {
                 );
                 if *first {
                     edit.request_focus();
+                    ui.ctx().request_repaint();
                     // Select the name without its ending, so the file type is kept.
                     let end = match (row.folder.is_none(), text.rfind('.')) {
                         (true, Some(dot)) if dot > 0 => text[..dot].chars().count(),

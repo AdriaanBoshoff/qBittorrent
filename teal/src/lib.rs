@@ -15,6 +15,8 @@ pub mod engine;
 #[cfg(all(windows, feature = "engine"))]
 pub mod firewall;
 #[cfg(feature = "engine")]
+mod folders;
+#[cfg(feature = "engine")]
 pub mod geo;
 pub mod history;
 pub mod model;
