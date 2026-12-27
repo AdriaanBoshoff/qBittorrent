@@ -16,6 +16,47 @@ pub enum Sharing {
     Never,
 }
 
+/// A SOCKS5 server between this PC and everyone else.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Proxy {
+    pub on: bool,
+    /// Such as 127.0.0.1:9050.
+    pub address: String,
+    pub user: String,
+    pub password: String,
+}
+
+// Without the password, so that it can't end up in a report about an error.
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Proxy({}, {})", self.on, self.address)
+    }
+}
+
+impl Proxy {
+    /// The proxy also looks up names, so that this PC doesn't have to.
+    pub fn url(&self) -> Result<Option<String>> {
+        if !self.on {
+            return Ok(None);
+        }
+        let wrong = "Write the proxy as a name and a port, such as 127.0.0.1:9050.";
+        let mut url =
+            url::Url::parse(&format!("socks5h://{}", self.address.trim())).context(wrong)?;
+        let plain = url.host_str().is_some_and(|h| !h.is_empty())
+            && url.username().is_empty()
+            && matches!(url.path(), "" | "/")
+            && url.query().is_none();
+        anyhow::ensure!(plain && url.port().is_some(), wrong);
+        if !self.user.is_empty() {
+            let set = url.set_username(&self.user).is_ok()
+                && url.set_password(Some(&self.password)).is_ok();
+            anyhow::ensure!(set, "The name or password of the proxy can't be used.");
+        }
+        Ok(Some(url.to_string()))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -27,8 +68,18 @@ pub struct Settings {
     pub up_limit: u32,
     /// How many torrents download at the same time. Zero means all of them.
     pub max_downloads: u32,
-    /// Finds peers through the public DHT network and the local network.
+    /// Finds peers through the public DHT network.
     pub discovery: bool,
+    pub local_discovery: bool,
+    /// Gives lists of peers to other peers, and uses theirs.
+    pub peer_exchange: bool,
+    /// Doesn't tell others which program this is.
+    pub hide_program: bool,
+    /// Tells peers about fewer pieces than there are.
+    pub report_less: bool,
+    pub proxy: Proxy,
+    /// Uses only this network adapter, and stays offline without it.
+    pub adapter: Option<String>,
     /// Asks the router to open a port.
     pub open_port: bool,
     /// Zero picks a new port at each start.
@@ -62,6 +113,12 @@ impl Default for Settings {
             up_limit: 0,
             max_downloads: 5,
             discovery: true,
+            local_discovery: true,
+            peer_exchange: true,
+            hide_program: false,
+            report_less: false,
+            proxy: Proxy::default(),
+            adapter: None,
             open_port: false,
             port: 0,
             blocklist: None,
@@ -110,6 +167,10 @@ pub fn load_settings(path: &Path) -> Result<Settings> {
     let raw: serde_json::Value = load(path)?;
     if raw.get("sharing").is_none() && raw["seed_when_done"] == false {
         settings.sharing = Sharing::UntilDone;
+    }
+    // This used to be one setting.
+    if raw.get("local_discovery").is_none() {
+        settings.local_discovery = settings.discovery;
     }
     Ok(settings)
 }
@@ -205,6 +266,7 @@ mod tests {
         assert_eq!(load::<Settings>(&path).unwrap(), Settings::default());
         let changed = Settings {
             discovery: false,
+            local_discovery: false,
             up_limit: 50,
             ..Default::default()
         };

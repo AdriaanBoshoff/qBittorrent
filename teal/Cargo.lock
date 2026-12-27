@@ -2648,6 +2648,7 @@ dependencies = [
  "librqbit-utp",
  "memmap2",
  "mime_guess",
+ "network-interface",
  "nix",
  "parking_lot 0.12.5",
  "rand 0.10.5",
@@ -2776,8 +2777,6 @@ dependencies = [
 [[package]]
 name = "librqbit-dualstack-sockets"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7189f1ff66ca75055137a38b062ba7df9691d071b7172e5090997c62eb4b4de"
 dependencies = [
  "axum",
  "backon",
@@ -5107,6 +5106,7 @@ dependencies = [
  "image",
  "librqbit",
  "maxminddb",
+ "network-interface",
  "reqwest",
  "rfd",
  "serde",

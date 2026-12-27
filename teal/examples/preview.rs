@@ -14,7 +14,7 @@ use std::{
 use teal::{
     blocks::{Blocks, Rule, parse},
     engine::{
-        FileRow, Health, Moving, Peer, Snapshot, Status, Torrent, Tracker, TrackerState, Usage,
+        FileRow, Health, Me, Moving, Peer, Snapshot, Status, Torrent, Tracker, TrackerState, Usage,
     },
     geo::{Details, GeoState, Network},
     history::{History, Period},
@@ -25,6 +25,7 @@ use teal::{
         App, Dialog, Page, Tab,
         add::{AddDialog, Draft},
         blocked::BanDialog,
+        peer_files::PeerFiles,
         player::{Playback, Volume},
         theme,
     },
@@ -238,6 +239,12 @@ fn sample() -> Snapshot {
         search: Some(312),
         watched: Some("ubuntu-26.04-desktop-amd64.iso".into()),
         peers: peers(),
+        me: Me {
+            program: "rqbit".into(),
+            progress: 0.64,
+            details: peers()[0].details.clone(),
+        },
+        peer_files: None,
         torrents: vec![
             torrent(
                 "ubuntu-26.04-desktop-amd64.iso",
@@ -416,7 +423,7 @@ struct Preview {
     out: PathBuf,
 }
 
-const SCENES: [&str; 23] = [
+const SCENES: [&str; 24] = [
     "player",
     "player_waiting",
     "player_music",
@@ -438,6 +445,7 @@ const SCENES: [&str; 23] = [
     "rename_file",
     "moving",
     "queued",
+    "peer_files",
     "empty",
     "main_tall",
 ];
@@ -509,6 +517,15 @@ impl Preview {
                     done: 43,
                     total: 100,
                 });
+            }
+            "peer_files" => {
+                app.tab = Tab::Peers;
+                let peer = app.snapshot.peers[1].clone();
+                let t = &app.snapshot.torrents[0];
+                let have = t.files.iter().enumerate();
+                let have = have.map(|(i, f)| f.len / (i as u64 + 1)).collect();
+                app.dialog = Some(Dialog::PeerFiles(Box::new(PeerFiles::new(&peer, &t.id))));
+                app.snapshot.peer_files = Some((peer.address, have));
             }
             "remove" => {
                 let t = &app.snapshot.torrents[0];

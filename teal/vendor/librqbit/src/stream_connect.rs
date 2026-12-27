@@ -67,6 +67,13 @@ pub(crate) struct StreamConnectorArgs {
     pub ipv4_only: bool,
 }
 
+/// Teal: a password can have characters that are written differently in an address.
+fn decoded(text: &str) -> anyhow::Result<String> {
+    Ok(urlencoding::decode(text)
+        .context("invalid name or password for the proxy")?
+        .into_owned())
+}
+
 impl SocksProxyConfig {
     /// socks5h:// resolves hostnames via the proxy; socks5:// resolves them locally.
     pub fn parse(url: &str) -> anyhow::Result<Self> {
@@ -79,7 +86,8 @@ impl SocksProxyConfig {
         let port = url.port().context("missing port")?;
         let up = url
             .password()
-            .map(|p| (url.username().to_owned(), p.to_owned()));
+            .map(|p| -> anyhow::Result<_> { Ok((decoded(url.username())?, decoded(p)?)) })
+            .transpose()?;
         Ok(Self {
             host: host.to_owned(),
             port,

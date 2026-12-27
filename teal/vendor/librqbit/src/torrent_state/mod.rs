@@ -191,6 +191,8 @@ pub struct ManagedTorrentShared {
     /// Teal: files with a lower rank are downloaded first. Files without one have rank 0.
     pub file_ranks: RwLock<Vec<i8>>,
     pub peer_id: Id20,
+    /// Teal: see `SessionOptions::hide_percent`.
+    pub(crate) hide: Option<(std::hash::RandomState, u8)>,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
     pub(crate) connector: Arc<StreamConnector>,
@@ -204,6 +206,16 @@ pub struct ManagedTorrentShared {
 }
 
 impl ManagedTorrentShared {
+    /// Teal: peers are not told that we have this piece.
+    pub(crate) fn hides(&self, piece: usize, total: usize) -> bool {
+        use std::hash::BuildHasher;
+        self.hide.as_ref().is_some_and(|(secret, percent)| {
+            // At least one, also in a small torrent.
+            piece == secret.hash_one("one") as usize % total.max(1)
+                || secret.hash_one(piece) % 100 < u64::from(*percent)
+        })
+    }
+
     pub(crate) fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
     }

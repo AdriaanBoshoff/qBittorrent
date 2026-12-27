@@ -903,6 +903,58 @@ impl TorrentStateLive {
         Ok(())
     }
 
+    fn no_pex(&self) -> bool {
+        let session = self.shared.session.upgrade();
+        session.is_none_or(|s| s.disable_pex)
+    }
+
+    /// Teal: takes the pieces out of a bitfield that peers should not know about.
+    fn hide_pieces(&self, bitfield: &mut [u8]) {
+        let total = self.lengths.total_pieces() as usize;
+        if self.shared.hide.is_some() {
+            for piece in (0..total).filter(|p| self.shared.hides(*p, total)) {
+                bitfield[piece / 8] &= !(0x80 >> (piece % 8));
+            }
+        }
+    }
+
+    /// Teal: how many pieces peers are told about.
+    pub fn reported_pieces(&self) -> usize {
+        if self.shared.options.disable_upload() {
+            return 0;
+        }
+        let have = self.lock_read("reported_pieces").get_chunks().map(|c| {
+            let pieces = c.get_have_pieces().as_bytes();
+            pieces.to_vec()
+        });
+        let mut have = have.unwrap_or_default();
+        if !have.is_empty() {
+            self.hide_pieces(&mut have);
+        }
+        have.iter().map(|b| b.count_ones() as usize).sum()
+    }
+
+    /// Teal: how many bytes of each file a connected peer has.
+    pub fn peer_file_bytes(&self, peer: SocketAddr) -> Option<Vec<u64>> {
+        self.peers.with_live(peer, |live| {
+            let has = |piece: u32| live.bitfield.get(piece as usize).is_some_and(|b| *b);
+            self.metadata
+                .file_infos
+                .iter()
+                .map(|f| {
+                    f.piece_range
+                        .clone()
+                        .filter(|p| live.seeder || has(*p))
+                        .map(|p| {
+                            self.lengths
+                                .size_of_piece_in_file(p, f.offset_in_torrent, f.len)
+                        })
+                        .sum()
+                })
+                .collect()
+        })
+    }
+
     /// Teal: see `ManagedTorrent::set_file_ranks`.
     pub(crate) fn sort_files(&self) {
         let sorted = sorted_files(&self.shared, &self.metadata);
@@ -1149,7 +1201,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                         "received noncompliant PEX message from {}, ignoring",
                         self.addr
                     );
-                } else {
+                } else if !self.state.no_pex() {
                     self.on_pex_message(pex);
                 }
             }
@@ -1166,7 +1218,9 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
     fn serialize_bitfield_message_to_buf(&self, buf: &mut [u8]) -> anyhow::Result<usize> {
         let g = self.state.lock_read("serialize_bitfield_message_to_buf");
-        let msg = Message::Bitfield(ByteBuf(g.get_chunks()?.get_have_pieces().as_bytes()));
+        let mut have = g.get_chunks()?.get_have_pieces().as_bytes().to_vec();
+        self.state.hide_pieces(&mut have);
+        let msg = Message::Bitfield(ByteBuf(&have));
         let len = msg.serialize(buf, &Default::default)?;
         trace!("sending: {:?}, length={}", &msg, len);
         Ok(len)
@@ -1220,7 +1274,16 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             }
         }
 
-        if !self.state.metadata.info.info().private && hs.m.ut_pex.is_some() {
+        if let Some(own) = &hs.yourip
+            && let Some(session) = self.state.shared.session.upgrade()
+        {
+            session.report_own_ip(own.0, self.addr.ip());
+        }
+
+        if !self.state.metadata.info.info().private
+            && hs.m.ut_pex.is_some_and(|id| id != 0)
+            && !self.state.no_pex()
+        {
             spawn_with_cancel(
                 debug_span!(
                     parent: self.state.shared.span.clone(),
@@ -1265,6 +1328,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         if self.state.shared.options.disable_upload() {
             return false;
         }
+        let total = self.state.lengths.total_pieces() as usize;
+        if self.state.shared.hides(id.get_usize(), total) {
+            return false;
+        }
         let have = self
             .state
             .peers
@@ -1284,6 +1351,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             && let Ok(len) = info_bytes.len().try_into()
         {
             handshake.metadata_size = Some(len);
+        }
+        if self.state.no_pex() {
+            // Zero means that it is not supported.
+            handshake.m.ut_pex = Some(0);
         }
 
         Ok(())

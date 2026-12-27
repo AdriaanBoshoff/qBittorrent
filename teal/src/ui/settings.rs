@@ -2,12 +2,15 @@
 
 use super::{blocked::BlockedPage, parts::*, theme::*};
 use crate::{
+    adapters,
     autostart::Autostart,
     blocks::Blocks,
     settings::{self, Settings, Sharing},
 };
 use eframe::egui::{self, DragValue, Layout, RichText, ScrollArea, Ui, vec2};
 use std::{
+    collections::BTreeMap,
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -47,6 +50,7 @@ pub struct SettingsDialog {
     error: Option<String>,
     blocks: Arc<Blocks>,
     blocked: BlockedPage,
+    adapters: BTreeMap<String, Vec<IpAddr>>,
 }
 
 const SIZE: egui::Vec2 = vec2(760.0, 470.0);
@@ -85,6 +89,7 @@ impl SettingsDialog {
             error: None,
             blocks,
             blocked: BlockedPage::default(),
+            adapters: adapters::all(),
         }
     }
 
@@ -165,6 +170,10 @@ impl SettingsDialog {
         if !folder.is_absolute() || temp.as_ref().is_some_and(|t| !t.is_absolute()) {
             self.page = Page::General;
             return Err("Choose a full folder path, such as D:\\Downloads.".into());
+        }
+        if let Err(e) = self.draft.proxy.url() {
+            self.page = Page::Privacy;
+            return Err(format!("{e:#}"));
         }
         self.draft.download_dir = folder;
         self.draft.temp_dir = temp;
@@ -317,6 +326,91 @@ impl SettingsDialog {
         note(
             ui,
             "Off means fewer people can see what you download, but some magnet links won't work.",
+        );
+        checkbox(
+            ui,
+            &mut s.peer_exchange,
+            false,
+            "Share lists of peers with peers",
+        );
+        note(
+            ui,
+            "Off means your address is not passed on this way, but Teal finds fewer peers.",
+        );
+        checkbox(
+            ui,
+            &mut s.local_discovery,
+            false,
+            "Search in my own network",
+        );
+        note(
+            ui,
+            "Off means that others on your Wi-Fi or cable network are not told what you download.",
+        );
+        heading(ui, "What peers are told");
+        checkbox(
+            ui,
+            &mut s.hide_program,
+            false,
+            "Don't tell which program I use",
+        );
+        note(
+            ui,
+            "Teal then has no name and a random number. Some trackers, above all private ones, \
+             refuse that.",
+        );
+        checkbox(ui, &mut s.report_less, false, "Report less than I have");
+        note(
+            ui,
+            "Peers hear about nine out of ten parts, so you never look like somebody with the \
+             whole torrent. Nobody can get the other parts from you. Trackers still get true \
+             numbers.",
+        );
+        heading(ui, "Proxy");
+        checkbox(ui, &mut s.proxy.on, false, "Use a SOCKS5 proxy");
+        if s.proxy.on {
+            let width = ui.available_width();
+            field(
+                ui,
+                &mut s.proxy.address,
+                "Address and port, such as 127.0.0.1:9050",
+                width - 24.0,
+            );
+            ui.horizontal(|ui| {
+                field(ui, &mut s.proxy.user, "Name (optional)", width / 2.0 - 28.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut s.proxy.password)
+                        .password(true)
+                        .hint_text("Password")
+                        .margin(egui::vec2(12.0, 8.0))
+                        .desired_width(width / 2.0 - 28.0),
+                );
+            });
+        }
+        note(
+            ui,
+            "Peers and trackers then see the address of the proxy. Nobody can connect to you \
+             first, and the public search, your own network and UDP trackers are not used. The \
+             password is kept in Teal's settings file.",
+        );
+        heading(ui, "Network adapter");
+        egui::ComboBox::from_id_salt("adapter")
+            .width(280.0)
+            .selected_text(s.adapter.as_deref().unwrap_or("Any"))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut s.adapter, None, "Any");
+                for (name, addresses) in &self.adapters {
+                    let text = match addresses.first() {
+                        Some(ip) => format!("{name} ({ip})"),
+                        None => name.clone(),
+                    };
+                    ui.selectable_value(&mut s.adapter, Some(name.clone()), text);
+                }
+            });
+        note(
+            ui,
+            "Teal uses only this one, for example that of a VPN, and stays offline when it is \
+             not connected.",
         );
         heading(ui, "Connections");
         checkbox(ui, &mut s.open_port, false, "Ask my router to open a port");

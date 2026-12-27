@@ -13,7 +13,7 @@ use teal::{
     blocks::{Rule, person},
     engine::{Command, Engine, Event, Health, NewTorrent, Status, Torrent},
     safety::Review,
-    settings::{Settings, Sharing},
+    settings::{Proxy, Settings, Sharing},
     storage::Priority,
     storage::Ratio,
 };
@@ -155,6 +155,7 @@ fn downloads_renames_skips_resumes_and_removes() {
     let settings = Settings {
         download_dir: downloads.clone(),
         discovery: false,
+        local_discovery: false,
         first_peers: vec![seeder.address],
         ..Default::default()
     };
@@ -273,6 +274,7 @@ fn removing_keeps_files_that_do_not_belong_to_the_torrent() {
     let settings = Settings {
         download_dir: downloads.clone(),
         discovery: false,
+        local_discovery: false,
         sharing: Sharing::UntilDone,
         first_peers: vec![seeder.address],
         ..Default::default()
@@ -313,6 +315,7 @@ fn a_missing_blocklist_keeps_the_client_offline() {
     let settings = Settings {
         download_dir: temp.path().join("Downloads"),
         discovery: false,
+        local_discovery: false,
         blocklist: Some(list.clone()),
         ..Default::default()
     };
@@ -333,7 +336,7 @@ fn a_missing_blocklist_keeps_the_client_offline() {
 }
 
 /// Starts a client that only knows the address of Teal, and returns how much it got.
-fn leech(folder: &Path, torrent: &[u8], teal: SocketAddr, time: Duration) -> u64 {
+fn leech(folder: &Path, torrent: &[u8], teal: SocketAddr, time: Duration, enough: u64) -> u64 {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let session = Session::new_with_opts(
@@ -359,7 +362,7 @@ fn leech(folder: &Path, torrent: &[u8], teal: SocketAddr, time: Duration) -> u64
             .into_handle()
             .unwrap();
         let start = Instant::now();
-        while start.elapsed() < time && t.stats().progress_bytes == 0 {
+        while start.elapsed() < time && t.stats().progress_bytes < enough {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let got = t.stats().progress_bytes;
@@ -382,6 +385,7 @@ fn shares_while_downloading(sharing: Sharing) -> (u64, u64) {
     let settings = Settings {
         download_dir: temp.path().join("Downloads"),
         discovery: false,
+        local_discovery: false,
         down_limit: 700,
         port,
         sharing,
@@ -422,6 +426,7 @@ fn shares_while_downloading(sharing: Sharing) -> (u64, u64) {
         &seeder.torrent,
         (Ipv4Addr::LOCALHOST, port).into(),
         Duration::from_secs(5),
+        1,
     );
     let t = engine.snapshot().torrents.remove(0);
     assert_eq!(
@@ -490,6 +495,7 @@ fn change_the_choice(restart: bool) {
     let settings = Settings {
         download_dir: downloads.clone(),
         discovery: false,
+        local_discovery: false,
         down_limit: 900,
         sharing: Sharing::UntilDone,
         first_peers: vec![seeder.address],
@@ -613,6 +619,7 @@ fn a_film_can_be_read_while_it_downloads() {
     let settings = Settings {
         download_dir: downloads.clone(),
         discovery: false,
+        local_discovery: false,
         down_limit: 2000,
         sharing: Sharing::UntilDone,
         first_peers: vec![seeder.address],
@@ -699,6 +706,7 @@ fn finished_files_can_be_used_while_teal_shares_them() {
     let settings = Settings {
         download_dir: temp.path().join("downloads"),
         discovery: false,
+        local_discovery: false,
         first_peers: vec![seeder.address],
         ..Default::default()
     };
@@ -737,6 +745,7 @@ fn sharing_ends_at_the_chosen_ratio() {
     let settings = Settings {
         download_dir: temp.path().join("Downloads"),
         discovery: false,
+        local_discovery: false,
         port,
         first_peers: vec![seeder.address],
         ..Default::default()
@@ -762,6 +771,7 @@ fn sharing_ends_at_the_chosen_ratio() {
         &seeder.torrent,
         (Ipv4Addr::LOCALHOST, port).into(),
         Duration::from_secs(4),
+        1,
     );
     let t = wait_for(&engine, Status::Finished);
     assert!(t.ratio() >= 0.01 && t.ratio_limit == Some(0.01));
@@ -800,6 +810,7 @@ fn move_and_rename(always_copy: bool) {
         download_dir: temp.path().join("Downloads"),
         down_limit: 700,
         discovery: false,
+        local_discovery: false,
         first_peers: vec![seeder.address],
         always_copy,
         ..Default::default()
@@ -898,6 +909,7 @@ fn important_torrents_and_files_come_first() {
         down_limit: 4000,
         max_downloads: 1,
         discovery: false,
+        local_discovery: false,
         first_peers: seeders.iter().map(|s| s.address).collect(),
         ..Default::default()
     };
@@ -954,4 +966,250 @@ fn important_torrents_and_files_come_first() {
     states(Status::Paused, Status::Seeding);
     engine.send(Command::Resume(ids[0].clone()));
     states(Status::Seeding, Status::Seeding);
+}
+
+/// Adds a torrent with all its files.
+fn add(engine: &Engine, settings: &Settings, magnet: &str) {
+    engine.send(Command::ReviewMagnet(magnet.into()));
+    let review = reviewed(engine).unwrap();
+    engine.send(Command::Add(Box::new(NewTorrent {
+        download_dir: settings.download_dir.clone(),
+        folder: review.folder.clone(),
+        paths: review.files.iter().map(|f| f.path.clone()).collect(),
+        wanted: (0..review.files.len()).collect(),
+        reuse_files: false,
+        review,
+    })));
+    added(engine).unwrap();
+}
+
+/// A SOCKS5 server that asks for a name and password. Returns its port and a list of the
+/// addresses that were asked for.
+fn proxy() -> (u16, Arc<std::sync::Mutex<Vec<SocketAddr>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let list = asked.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (mut client, list) = (client.unwrap(), list.clone());
+            std::thread::spawn(move || -> std::io::Result<()> {
+                let mut b = [0; 256];
+                client.read_exact(&mut b[..2])?;
+                let methods = b[1] as usize;
+                client.read_exact(&mut b[..methods])?;
+                client.write_all(&[5, 2])?;
+                for _ in 0..2 {
+                    client.read_exact(&mut b[..1])?;
+                    let len = match b[0] {
+                        // The version comes before the length of the name.
+                        1 => {
+                            client.read_exact(&mut b[..1])?;
+                            b[0]
+                        }
+                        len => len,
+                    } as usize;
+                    client.read_exact(&mut b[..len])?;
+                    if !matches!(&b[..len], b"me" | b"p@ss:w/rd") {
+                        client.write_all(&[1, 1])?;
+                        return Ok(());
+                    }
+                }
+                client.write_all(&[1, 0])?;
+                client.read_exact(&mut b[..10])?;
+                assert_eq!(b[..4], [5, 1, 0, 1], "an IPv4 connection");
+                let to: SocketAddr =
+                    ([b[4], b[5], b[6], b[7]], u16::from_be_bytes([b[8], b[9]])).into();
+                list.lock().unwrap().push(to);
+                let mut server = std::net::TcpStream::connect(to)?;
+                client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+                let (mut a, mut b) = (client.try_clone()?, server.try_clone()?);
+                std::thread::spawn(move || std::io::copy(&mut a, &mut b));
+                std::io::copy(&mut server, &mut client)?;
+                Ok(())
+            });
+        }
+    });
+    (port, asked)
+}
+
+#[test]
+fn a_proxy_carries_every_connection() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source\\Pack");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("a.bin"), content(40, 2_000_000)).unwrap();
+    let seeder = seed(&source);
+    let (port, asked) = proxy();
+    let mut settings = Settings {
+        download_dir: temp.path().join("Downloads"),
+        first_peers: vec![seeder.address],
+        ..Default::default()
+    };
+    settings.proxy = Proxy {
+        on: true,
+        address: format!("127.0.0.1:{port}"),
+        user: "me".into(),
+        password: "p@ss:w/rd".into(),
+    };
+    let engine = start(&temp.path().join("data"), settings.clone());
+    add(&engine, &settings, &seeder.magnet);
+    wait_for(&engine, Status::Seeding);
+    let asked = asked.lock().unwrap();
+    assert!(asked.len() >= 2 && asked.iter().all(|a| *a == seeder.address));
+    // The public search can't use a proxy.
+    assert_eq!(engine.snapshot().search, None);
+}
+
+#[test]
+fn a_wrong_proxy_or_a_missing_adapter_keeps_teal_offline() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut settings = Settings {
+        download_dir: temp.path().join("Downloads"),
+        discovery: false,
+        local_discovery: false,
+        adapter: Some("No such adapter".into()),
+        ..Default::default()
+    };
+    let engine = Engine::start(temp.path().to_owned(), settings.clone(), || {}).unwrap();
+    let failure = |part: &str| {
+        wait(part, || match engine.snapshot().health {
+            Health::Failed(why) => why.contains(part).then_some(()),
+            _ => None,
+        })
+    };
+    failure("No such adapter");
+    settings.adapter = None;
+    settings.proxy.on = true;
+    settings.proxy.address = "http://127.0.0.1".into();
+    engine.send(Command::Apply(settings));
+    failure("Write the proxy");
+}
+
+#[test]
+fn one_adapter_is_enough() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source\\Pack");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("a.bin"), content(41, 2_000_000)).unwrap();
+    let seeder = seed(&source);
+    let local = teal::adapters::all()
+        .into_iter()
+        .find(|(_, addresses)| addresses.iter().any(|a| a.is_loopback()))
+        .unwrap();
+    let settings = Settings {
+        download_dir: temp.path().join("Downloads"),
+        discovery: false,
+        local_discovery: false,
+        first_peers: vec![seeder.address],
+        adapter: Some(local.0),
+        ..Default::default()
+    };
+    let engine = start(&temp.path().join("data"), settings.clone());
+    add(&engine, &settings, &seeder.magnet);
+    wait_for(&engine, Status::Seeding);
+}
+
+/// Waits for a connection and returns the peer ID and the handshake with more details.
+fn greeting(listener: &std::net::TcpListener) -> (Vec<u8>, Vec<u8>) {
+    use std::io::{Read, Write};
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut hello = [0; 68];
+    peer.read_exact(&mut hello).unwrap();
+    let id = hello[48..].to_vec();
+    hello[48..].fill(b'x');
+    peer.write_all(&hello).unwrap();
+    let mut len = [0; 4];
+    peer.read_exact(&mut len).unwrap();
+    let mut more = vec![0; u32::from_be_bytes(len) as usize];
+    peer.read_exact(&mut more).unwrap();
+    (id, more)
+}
+
+#[test]
+fn peers_are_told_as_little_as_chosen() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source\\Pack");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("a.bin"), content(42, 9_000_000)).unwrap();
+    let seeder = seed(&source);
+    let file = temp.path().join("pack.torrent");
+    std::fs::write(&file, &seeder.torrent).unwrap();
+    let has = |all: &[u8], part: &[u8]| all.windows(part.len()).any(|w| w == part);
+
+    let mut ids = Vec::new();
+    for hide in [false, false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let name = |what: &str| temp.path().join(format!("{what}{}", ids.len()));
+        let settings = Settings {
+            download_dir: name("Downloads"),
+            discovery: false,
+            local_discovery: false,
+            peer_exchange: !hide,
+            hide_program: hide,
+            first_peers: vec![listener.local_addr().unwrap()],
+            ..Default::default()
+        };
+        let engine = start(&name("data"), settings.clone());
+        engine.send(Command::ReviewFile(file.clone()));
+        let review = reviewed(&engine).unwrap();
+        engine.send(Command::Add(Box::new(NewTorrent {
+            download_dir: settings.download_dir,
+            folder: review.folder.clone(),
+            paths: review.files.iter().map(|f| f.path.clone()).collect(),
+            wanted: vec![0],
+            reuse_files: false,
+            review,
+        })));
+        let (id, more) = greeting(&listener);
+        assert_eq!(id.starts_with(b"-rQ0000-"), !hide);
+        assert_eq!(has(&more, b"5:rqbit"), !hide);
+        assert_eq!(has(&more, b"6:ut_pexi0e"), hide);
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1]);
+
+    // Someone who only knows Teal never gets everything, although Teal has it.
+    let port = std::net::TcpListener::bind("[::]:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port();
+    let settings = Settings {
+        download_dir: temp.path().join("Downloads"),
+        discovery: false,
+        local_discovery: false,
+        report_less: true,
+        down_limit: 3000,
+        port,
+        first_peers: vec![seeder.address],
+        ..Default::default()
+    };
+    let engine = start(&temp.path().join("data"), settings.clone());
+    add(&engine, &settings, &seeder.magnet);
+    // What a peer has of each file is known: the seeder has everything.
+    let t = wait_for(&engine, Status::Downloading);
+    engine.send(Command::Watch(Some(t.id)));
+    engine.send(Command::WatchPeer(Some(seeder.address)));
+    wait("its files", || {
+        let (peer, have) = engine.snapshot().peer_files?;
+        (peer == seeder.address && have == [9_000_000]).then_some(())
+    });
+    wait_for(&engine, Status::Seeding);
+    let told = wait("what peers are told", || {
+        let me = engine.snapshot().me;
+        (me.progress > 0.3).then_some(me.progress)
+    });
+    assert!((0.3..1.0).contains(&told), "{told}");
+    drop(seeder);
+    let teal = (Ipv4Addr::LOCALHOST, port).into();
+    let torrent = std::fs::read(&file).unwrap();
+    let other = temp.path().join("other");
+    let got = leech(&other, &torrent, teal, Duration::from_secs(6), u64::MAX);
+    assert!(got > 0 && got < 9_000_000, "{got}");
+    assert!(
+        (got as f32 / 9_000_000.0 - told).abs() < 0.2,
+        "{got} {told}"
+    );
 }

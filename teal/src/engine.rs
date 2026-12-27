@@ -2,6 +2,7 @@
 //! commands and reads a snapshot of the torrents.
 
 use crate::{
+    adapters,
     blocks::Blocks,
     geo::{Details, Geo, GeoState},
     history::{self, History},
@@ -13,9 +14,10 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerOptions,
-    ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
-    api::TorrentIdOrHash, limits::LimitsConfig, storage::StorageFactoryExt, tracker_comms,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, DhtSessionConfig,
+    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
+    TorrentStatsState, api::TorrentIdOrHash, limits::LimitsConfig, storage::StorageFactoryExt,
+    tracker_comms,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -90,6 +92,8 @@ pub enum Command {
     Recheck(String),
     /// Lists the peers of one torrent in the snapshot, or of none.
     Watch(Option<String>),
+    /// Says in the snapshot what one of these peers has of each file.
+    WatchPeer(Option<SocketAddr>),
     Apply(Settings),
     Stop,
 }
@@ -274,6 +278,17 @@ impl std::ops::Add for Usage {
     }
 }
 
+/// This PC, as the peers of the watched torrent see it.
+#[derive(Clone, Debug, Default)]
+pub struct Me {
+    /// Empty when Teal doesn't tell.
+    pub program: String,
+    /// The part of the torrent that peers know about.
+    pub progress: f32,
+    /// From the address that peers report. None until enough of them did.
+    pub details: Option<Details>,
+}
+
 #[derive(Clone, Default)]
 pub struct Snapshot {
     /// Since Teal was started.
@@ -284,6 +299,9 @@ pub struct Snapshot {
     /// The torrent that `peers` belongs to.
     pub watched: Option<String>,
     pub peers: Vec<Peer>,
+    pub me: Me,
+    /// How many bytes of each file the watched peer has.
+    pub peer_files: Option<(SocketAddr, Vec<u64>)>,
     pub geo: GeoState,
     /// How many computers the public peer search knows. `None` when it is off.
     pub search: Option<usize>,
@@ -390,6 +408,11 @@ impl Output {
         (self.wake)();
     }
 
+    fn waits_for_adapter(&self) -> bool {
+        let health = &self.snapshot.lock().unwrap().health;
+        matches!(health, Health::Failed(why) if why.contains("network adapter"))
+    }
+
     fn health(&self, health: Health) {
         let mut s = self.snapshot.lock().unwrap();
         s.health = health;
@@ -420,6 +443,17 @@ async fn open_session(
     if let Some(problem) = blocks.problem() {
         bail!("{problem}");
     }
+    let proxy_url = s.proxy.url()?;
+    let direct = proxy_url.is_none();
+    let listen_ip = match &s.adapter {
+        Some(name) => adapters::address(name).with_context(|| {
+            format!(
+                "The network adapter \"{name}\" is not connected, so Teal stays offline. \
+                 It goes on by itself when the adapter is back."
+            )
+        })?,
+        None => Ipv6Addr::UNSPECIFIED.into(),
+    };
     std::fs::create_dir_all(&s.download_dir)
         .with_context(|| format!("Could not create {}", s.download_dir.display()))?;
     let blocklist_url = match &s.blocklist {
@@ -442,23 +476,34 @@ async fn open_session(
     let session = Session::new_with_opts(
         s.download_dir.clone(),
         SessionOptions {
-            dht: s.discovery.then_some(DhtSessionConfig {
+            // These can't use a proxy, so they would show the address of this PC.
+            dht: (s.discovery && direct).then_some(DhtSessionConfig {
                 persistence: None,
                 ..Default::default()
             }),
-            disable_local_service_discovery: !s.discovery,
+            disable_local_service_discovery: !s.local_discovery || !direct,
+            disable_pex: !s.peer_exchange,
+            hide_percent: if s.report_less { 10 } else { 0 },
+            bind_device_name: s.adapter.clone(),
+            connect: Some(ConnectionOptions {
+                proxy_url,
+                ..Default::default()
+            }),
             fastresume: true,
             persistence: Some(SessionPersistenceConfig::Json {
                 folder: Some(data_dir.join("session")),
             }),
-            listen: Some(ListenerOptions {
-                listen_addr: (Ipv6Addr::UNSPECIFIED, s.port).into(),
+            listen: direct.then(|| ListenerOptions {
+                listen_addr: (listen_ip, s.port).into(),
                 enable_upnp_port_forwarding: s.open_port,
                 ..Default::default()
             }),
             // A unique name would make this client easy to follow between swarms, so
             // peers see the same library name as many others, without a version.
-            client_name_and_version: Some("rqbit".into()),
+            client_name_and_version: Some(match s.hide_program {
+                true => String::new(),
+                false => "rqbit".into(),
+            }),
             peer_id: Some(librqbit::generate_azereus_style(*b"rQ", (0, 0, 0, 0))),
             ratelimits: limits(s),
             blocklist_url,
@@ -574,7 +619,17 @@ async fn run(
                 out.health(Health::Failed(explain(e)));
                 // Offline until the settings change.
                 loop {
-                    match commands.recv().await {
+                    let command = tokio::select! {
+                        command = commands.recv() => command,
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                            let adapter = settings.adapter.as_deref();
+                            if out.waits_for_adapter() && adapter.and_then(adapters::address).is_some() {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    match command {
                         Some(Command::Apply(new)) => {
                             geo.turn(new.ip_details);
                             settings = new;
@@ -583,6 +638,7 @@ async fn run(
                         None | Some(Command::Stop) => return,
                         Some(Command::CancelReview) => {}
                         Some(Command::Watch(id)) => watched = id,
+                        Some(Command::WatchPeer(_)) => {}
                         Some(Command::ReviewFile(_) | Command::ReviewMagnet(_)) => {
                             out.event(Event::Reviewed(Err(
                                 "Teal is offline. Check the settings first.".into(),
@@ -607,6 +663,7 @@ async fn run(
             failed: HashSet::new(),
             last_data: HashMap::new(),
             watched: watched.clone(),
+            watched_peer: None,
             traffic: HashMap::new(),
         };
         out.snapshot.lock().unwrap().geo = geo.state();
@@ -614,12 +671,18 @@ async fn run(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ticks = 0u32;
         let mut blocked = blocks.version();
+        let own_address = settings.adapter.as_deref().and_then(adapters::address);
         let restart = loop {
             tokio::select! {
                 _ = tick.tick() => {
                     if blocked != blocks.version() {
                         blocked = blocks.version();
                         worker.torrents().iter().for_each(|t| t.disconnect_blocked());
+                    }
+                    if let Some(name) = &settings.adapter
+                        && adapters::address(name) != own_address
+                    {
+                        break true;
                     }
                     worker.refresh(&mut totals, &geo, true).await;
                     ticks += 1;
@@ -704,6 +767,7 @@ struct Worker {
     last_data: HashMap<String, Instant>,
 
     watched: Option<String>,
+    watched_peer: Option<SocketAddr>,
     /// Bytes received and sent per peer at the last tick, and the speeds since the one before.
     traffic: HashMap<SocketAddr, Traffic>,
 }
@@ -834,6 +898,10 @@ impl Worker {
             Command::Select { id, files, on } => self.select(&id, &files, on).await,
             Command::Read { id, file, requests } => self.read(&id, file, requests),
             Command::Remove { id, delete_files } => self.remove(&id, delete_files, totals).await,
+            Command::WatchPeer(peer) => {
+                self.watched_peer = peer;
+                Ok(())
+            }
             Command::Apply(_) | Command::Watch(_) | Command::Stop => Ok(()),
         };
         if let Err(e) = result {
@@ -1277,6 +1345,8 @@ impl Worker {
         }
         let mut rows = Vec::new();
         let mut peers_now = Vec::new();
+        let mut me = Me::default();
+        let mut peer_files = None;
         for t in self.torrents() {
             let id = t.info_hash().as_string();
             let stats = t.stats();
@@ -1328,6 +1398,8 @@ impl Worker {
             let layout = self.layouts.get(&id);
             if self.watched.as_ref() == Some(&id) {
                 peers_now = self.peers(&t, geo);
+                me = self.me(&t, geo);
+                peer_files = self.peer_files(&t);
             }
             let files = match self.files.get(&id) {
                 Some(files) => files.clone(),
@@ -1406,6 +1478,8 @@ impl Worker {
         s.all_time = totals.all_time();
         s.torrents = rows.into_iter().map(|(_, t)| t).collect();
         s.peers = peers_now;
+        s.me = me;
+        s.peer_files = peer_files;
         s.watched = self.watched.clone();
         s.geo = geo.state();
         s.search = self.session.get_dht().map(|dht| {
@@ -1414,6 +1488,26 @@ impl Worker {
         });
         drop(s);
         (self.out.wake)();
+    }
+
+    fn me(&self, t: &ManagedTorrent, geo: &Geo) -> Me {
+        let pieces = t.with_metadata(|m| m.lengths().total_pieces()).unwrap_or(0);
+        let reported = t.live().map_or(0, |l| l.reported_pieces());
+        Me {
+            program: self.session.client_name_and_version().to_owned(),
+            progress: reported as f32 / pieces.max(1) as f32,
+            details: self.session.own_ip().and_then(|ip| geo.look_up(ip)),
+        }
+    }
+
+    fn peer_files(&self, t: &ManagedTorrent) -> Option<(SocketAddr, Vec<u64>)> {
+        let peer = self.watched_peer?;
+        // The library may know an IPv4 address in its IPv6 form.
+        let key = self
+            .traffic
+            .keys()
+            .find(|a| a.port() == peer.port() && a.ip().to_canonical() == peer.ip())?;
+        Some((peer, t.live()?.peer_file_bytes(*key)?))
     }
 
     fn peers(&mut self, t: &ManagedTorrent, geo: &Geo) -> Vec<Peer> {

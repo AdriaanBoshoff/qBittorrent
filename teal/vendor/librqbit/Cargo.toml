@@ -371,3 +371,7 @@ features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
 ]
+
+# Teal: for the address of a network adapter.
+[target."cfg(windows)".dependencies.network-interface]
+version = "2"

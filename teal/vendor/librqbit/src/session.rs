@@ -143,6 +143,13 @@ pub struct Session {
     pub blocklist: IpRanges,
     pub allowlist: Option<IpRanges>,
     pub(crate) blocked: Option<Blocked>,
+    /// Teal: makes a peer ID for each torrent.
+    secret: std::hash::RandomState,
+    pub(crate) disable_pex: bool,
+    hide_percent: u8,
+    proxied: bool,
+    /// Teal: our own addresses, each with the peers that reported it.
+    own_ips: parking_lot::Mutex<HashMap<std::net::IpAddr, HashSet<std::net::IpAddr>>>,
 
     // Monitoring / tracing / logging
     pub(crate) stats: Arc<SessionStats>,
@@ -472,6 +479,10 @@ pub struct SessionOptions {
     pub allowlist_url: Option<String>,
     /// Teal: says for each address if it is blocked.
     pub blocked: Option<Blocked>,
+    /// Teal: neither sends nor uses lists of peers from other peers.
+    pub disable_pex: bool,
+    /// Teal: about this share of our pieces is not reported to peers.
+    pub hide_percent: u8,
 
     // The list of tracker URLs to always use for each torrent.
     pub trackers: HashSet<url::Url>,
@@ -513,6 +524,8 @@ impl Default for SessionOptions {
             blocklist_url: None,
             allowlist_url: None,
             blocked: None,
+            disable_pex: false,
+            hide_percent: 0,
             trackers: HashSet::new(),
             peer_limit: None,
             #[cfg(feature = "disable-upload")]
@@ -704,6 +717,7 @@ impl Session {
                 .context("error initializing session persistence store")?;
 
             let proxy_url = opts.connect.as_ref().and_then(|s| s.proxy_url.as_ref());
+            let proxied = proxy_url.is_some();
             let proxy_config = match proxy_url {
                 Some(pu) => Some(
                     SocksProxyConfig::parse(pu)
@@ -728,11 +742,29 @@ impl Session {
                     if let Some(bd) = opts.bind_device_name.as_ref() {
                         b = b.interface(bd);
                     }
+                    #[cfg(windows)]
+                    if let Some(name) = opts.bind_device_name.as_ref() {
+                        // Windows sends from the adapter that has this address.
+                        use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+                        let own = NetworkInterface::show()
+                            .context("error listing network adapters")?
+                            .into_iter()
+                            .filter(|n| n.name == *name)
+                            .flat_map(|n| n.addr)
+                            .map(|a| a.ip())
+                            .min_by_key(|ip| ip.is_ipv6())
+                            .context("the network adapter has no address")?;
+                        b = b.local_address(own);
+                    }
                     b
                 };
 
+                let builder = if client_name_and_version.is_empty() {
+                    builder
+                } else {
+                    builder.user_agent(&client_name_and_version)
+                };
                 builder
-                    .user_agent(&client_name_and_version)
                     .build()
                     .context("error building HTTP(S) client")?
             };
@@ -825,6 +857,11 @@ impl Session {
                 blocklist,
                 allowlist,
                 blocked: opts.blocked,
+                secret: Default::default(),
+                disable_pex: opts.disable_pex,
+                hide_percent: opts.hide_percent,
+                proxied,
+                own_ips: Default::default(),
                 lsd,
             });
 
@@ -950,7 +987,7 @@ impl Session {
             .context("error reading handshake")?;
         trace!("received handshake from {addr}: {:?}", h);
 
-        if h.peer_id == self.peer_id {
+        if h.peer_id == self.peer_id_for(h.info_hash) {
             bail!("seems like we are connecting to ourselves, ignoring");
         }
 
@@ -1033,6 +1070,53 @@ impl Session {
     ) -> anyhow::Result<()> {
         let pf = librqbit_upnp::UpnpPortForwarder::new(vec![port], None, bind_device)?;
         pf.run_forever().await
+    }
+
+    /// Teal: another ID for each torrent and start, so that nobody can see that two torrents
+    /// belong to the same person by it.
+    pub fn peer_id_for(&self, info_hash: Id20) -> Id20 {
+        use std::hash::BuildHasher;
+        let mut id = self.peer_id;
+        // The first eight bytes name the program.
+        let start = if self.client_name_and_version.is_empty() {
+            0
+        } else {
+            8
+        };
+        for (i, part) in id.0[start..].chunks_mut(8).enumerate() {
+            let hash = self.secret.hash_one((i, info_hash.0)).to_le_bytes();
+            part.copy_from_slice(&hash[..part.len()]);
+        }
+        id
+    }
+
+    pub(crate) fn report_own_ip(&self, own: std::net::IpAddr, from: std::net::IpAddr) {
+        let own = own.to_canonical();
+        let local = match own {
+            std::net::IpAddr::V4(ip) => {
+                ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+            }
+            std::net::IpAddr::V6(ip) => {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+            }
+        };
+        let mut all = self.own_ips.lock();
+        if !local && (all.len() < 100 || all.contains_key(&own)) {
+            let from_them = all.entry(own).or_default();
+            if from_them.len() < 1000 {
+                from_them.insert(from);
+            }
+        }
+    }
+
+    /// Teal: our address, as at least two other peers see it.
+    pub fn own_ip(&self) -> Option<std::net::IpAddr> {
+        let all = self.own_ips.lock();
+        let most = all.iter().max_by_key(|(_, from)| from.len())?;
+        (most.1.len() > 1).then_some(*most.0)
     }
 
     pub(crate) fn is_blocked(&self, ip: std::net::IpAddr) -> bool {
@@ -1381,7 +1465,9 @@ impl Session {
                 file_ranks: Default::default(),
                 files_created: Default::default(),
                 spawner: self.spawner.clone(),
-                peer_id: self.peer_id,
+                peer_id: self.peer_id_for(info_hash),
+                hide: (self.hide_percent > 0)
+                    .then(|| (std::hash::RandomState::new(), self.hide_percent)),
                 storage_factory,
                 options: ManagedTorrentOptions {
                     force_tracker_interval: opts.force_tracker_interval,
@@ -1576,6 +1662,10 @@ impl Session {
         }
         let mut seen = HashSet::new();
         trackers.retain(|t| seen.insert(t.clone()));
+        if self.proxied {
+            // These would show our address, because UDP doesn't go through the proxy.
+            trackers.retain(|t| t.scheme() != "udp");
+        }
         trackers
     }
 
@@ -1619,7 +1709,7 @@ impl Session {
         };
         let tracker_rx = TrackerComms::start(
             info_hash,
-            self.peer_id,
+            self.peer_id_for(info_hash),
             trackers.into_iter().collect(),
             Box::new(tracker_rx_stats),
             force_tracker_interval,
@@ -1707,7 +1797,7 @@ impl Session {
         peer_opts: Option<PeerConnectionOptions>,
     ) -> anyhow::Result<ResolveMagnetResult> {
         match read_metainfo_from_peer_receiver(
-            self.peer_id,
+            self.peer_id_for(info_hash),
             info_hash,
             Default::default(),
             peer_rx,

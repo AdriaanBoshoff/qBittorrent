@@ -21,6 +21,7 @@ flate2 = "1"
 # A copy with small changes, see vendor/librqbit/TEAL.md.
 librqbit = { path = "vendor/librqbit", version = "=9.1.0", default-features = false, features = ["rust-tls", "disable-upload"] }
 maxminddb = "0.34"
+network-interface = "2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rfd = "0.17"
 serde = { version = "1", features = ["derive", "rc"] }
@@ -42,3 +43,7 @@ winresource = "0.1"
 lto = "thin"
 strip = true
 overflow-checks = true
+
+[patch.crates-io]
+# A copy with a small change, see its TEAL.md.
+librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }

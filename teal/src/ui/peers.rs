@@ -2,8 +2,8 @@
 
 use super::{header, parts::*, theme::*, widths};
 use crate::{
-    engine::{Peer, Snapshot, Status, Torrent},
-    geo::{GeoState, Network},
+    engine::{Me, Peer, Snapshot, Status, Torrent},
+    geo::{Details, GeoState, Network},
 };
 use eframe::egui::{
     Align, Color32, Label, Layout, Response, RichText, Role, ScrollArea, Sense, Ui, WidgetInfo,
@@ -49,20 +49,24 @@ fn role(seeding: bool, progress: f32) -> String {
     }
 }
 
-/// This PC, as the first row.
-fn own_text(t: &Torrent, column: Column) -> String {
+/// This PC, as the first row, with what the others see.
+fn own_text(t: &Torrent, me: &Me, column: Column) -> String {
+    let details = me.details.as_ref();
     match column {
         Column::Address => "You".into(),
-        Column::Role => role(t.status == Status::Seeding, t.progress()),
-        Column::Client => "Teal".into(),
+        Column::Role => role(me.progress >= 1.0, me.progress),
+        Column::Client if me.program.is_empty() => "Not told".into(),
+        Column::Client => me.program.clone(),
         Column::Down => speed(t.down),
         Column::Up => speed(t.up),
-        Column::Country | Column::Provider | Column::Network => String::new(),
+        Column::Country => details.map_or_else(String::new, |d| d.country.clone()),
+        Column::Provider => details.map_or_else(String::new, |d| d.provider.clone()),
+        Column::Network => network(details).into(),
     }
 }
 
-fn network(p: &Peer) -> &'static str {
-    match p.details.as_ref().and_then(|d| d.network) {
+fn network(details: Option<&Details>) -> &'static str {
+    match details.and_then(|d| d.network) {
         Some(Network::Vpn) => "VPN",
         Some(Network::Datacenter) => "Datacenter",
         Some(Network::Local) => "Local",
@@ -77,7 +81,7 @@ fn text(p: &Peer, column: Column) -> String {
         Column::Role => role(p.seeding, p.progress),
         Column::Country => details.map_or_else(String::new, |d| d.country.clone()),
         Column::Provider => details.map_or_else(String::new, |d| d.provider.clone()),
-        Column::Network => network(p).into(),
+        Column::Network => network(details).into(),
         Column::Client => p.client.clone(),
         Column::Down => speed(p.down),
         Column::Up => speed(p.up),
@@ -156,6 +160,7 @@ pub enum Action {
     /// Turn on the IP details.
     Details,
     Ban(Box<Peer>),
+    Files(Box<Peer>),
 }
 
 pub fn show(
@@ -229,9 +234,10 @@ pub fn show(
         _ => TEXT,
     };
     row(ui, columns, right, true, |c| {
-        (own_text(t, c), color(c, t.status == Status::Seeding))
+        let me = &snapshot.me;
+        (own_text(t, me, c), color(c, me.progress >= 1.0))
     })
-    .on_hover_text("This PC. Others see your IP address, and the program name rqbit.");
+    .on_hover_text("This PC, as the others see it. They also see your IP address.");
     if peers.is_empty() {
         ui.add_space(8.0);
         ui.label(dim(if t.peers > 0 {
@@ -246,13 +252,17 @@ pub fn show(
         .show_rows(ui, 28.0, peers.len(), |ui, range| {
             for p in &peers[range] {
                 let response = row(ui, columns, right, false, |c| {
-                    let vpn = c == Column::Network && network(p) == "VPN";
+                    let vpn = c == Column::Network && network(p.details.as_ref()) == "VPN";
                     let color = if vpn { WARNING } else { color(c, p.seeding) };
                     (text(p, c), color)
                 });
                 response.on_hover_text(hover(p)).context_menu(|ui| {
                     if ui.button("Copy address").clicked() {
                         ui.ctx().copy_text(p.address.to_string());
+                        ui.close();
+                    }
+                    if ui.button("Show files").clicked() {
+                        action = Some(Action::Files(Box::new(p.clone())));
                         ui.close();
                     }
                     if ui.button("Ban…").clicked() {

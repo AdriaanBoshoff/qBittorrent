@@ -5,6 +5,7 @@ pub mod blocked;
 mod files;
 pub mod icon;
 pub mod parts;
+pub mod peer_files;
 pub mod peers;
 pub mod player;
 pub mod settings;
@@ -32,6 +33,7 @@ use eframe::egui::{
     Ui, ViewportCommand, WidgetInfo, pos2, vec2,
 };
 use parts::*;
+use peer_files::PeerFiles;
 use player::{Playback, Volume};
 pub use settings::{Page, SettingsDialog};
 use std::{
@@ -109,6 +111,7 @@ pub enum Dialog {
     },
     Settings(Box<SettingsDialog>),
     Ban(Box<BanDialog>),
+    PeerFiles(Box<PeerFiles>),
     /// Another name for a file or folder of a torrent.
     Rename {
         id: String,
@@ -138,6 +141,7 @@ pub struct App {
     pub details_size: f32,
     /// The torrent whose peers the engine was asked to list.
     watching: Option<String>,
+    watching_peer: Option<std::net::SocketAddr>,
     pub dialog: Option<Dialog>,
     pub playback: Option<player::Shared>,
     volume: Volume,
@@ -178,6 +182,7 @@ impl App {
             period: Period::default(),
             details_size: 300.0,
             watching: None,
+            watching_peer: None,
             dialog: None,
             playback: None,
             volume: Volume::default(),
@@ -391,6 +396,14 @@ impl App {
             self.watching = watch.clone();
             self.send(Command::Watch(watch));
         }
+        let peer = match &self.dialog {
+            Some(Dialog::PeerFiles(files)) => Some(files.peer),
+            _ => None,
+        };
+        if peer != self.watching_peer {
+            self.watching_peer = peer;
+            self.send(Command::WatchPeer(peer));
+        }
     }
 
     fn visible(&self) -> Vec<Torrent> {
@@ -528,7 +541,9 @@ impl App {
                     Sharing::UntilDone => "Sharing stops when done",
                     Sharing::Never => "Sharing off",
                 },
-                if s.discovery {
+                if s.proxy.on {
+                    "Through a proxy"
+                } else if s.discovery {
                     "Public peer search on"
                 } else {
                     "Public peer search off"
@@ -910,6 +925,10 @@ impl App {
                         }
                         self.send(Command::Apply(self.settings.clone()));
                     }
+                    Some(peers::Action::Files(peer)) => {
+                        let files = PeerFiles::new(&peer, &t.id);
+                        self.dialog = Some(Dialog::PeerFiles(Box::new(files)));
+                    }
                     Some(peers::Action::Ban(peer)) => {
                         let ban = BanDialog::new(&peer, &t.name);
                         self.dialog = Some(Dialog::Ban(Box::new(ban)));
@@ -1075,6 +1094,7 @@ impl App {
                     }
                 });
             }
+            Dialog::PeerFiles(files) => keep = files.show(ui, &self.snapshot),
             Dialog::Ban(ban) => keep = ban.show(ui, &self.blocks),
             Dialog::Settings(dialog) => match dialog.show(ui, &self.settings_file) {
                 settings::Outcome::Open => {}
