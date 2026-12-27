@@ -12,3 +12,4 @@ pub mod settings;
 pub mod storage;
 pub mod stream;
 pub mod ui;
+pub mod web;

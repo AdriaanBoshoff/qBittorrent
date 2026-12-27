@@ -328,7 +328,7 @@ fn a_missing_blocklist_keeps_the_client_offline() {
     };
     assert!(failure(&engine).contains("missing"));
     std::fs::write(&list, "Example:192.0.2.0-192.0.2.255\n").unwrap();
-    engine.send(Command::Apply(settings));
+    engine.send(Command::Apply(Box::new(settings)));
     wait("engine to start", || {
         (engine.snapshot().health == Health::Running).then_some(())
     });
@@ -845,7 +845,7 @@ fn move_and_rename(always_copy: bool) {
     // The temporary folder is chosen halfway.
     let unfinished = temp.path().join("Unfinished");
     settings.temp_dir = Some(unfinished.clone());
-    engine.send(Command::Apply(settings.clone()));
+    engine.send(Command::Apply(Box::new(settings.clone())));
     let t = running(&engine, "the first move", &|t| {
         t.folder.starts_with(&unfinished) && t.status == Status::Downloading
     });
@@ -870,7 +870,7 @@ fn move_and_rename(always_copy: bool) {
     assert!(t.folder.join("better.bin").exists() && t.folder.join("extra\\b.bin").exists());
     assert!(t.have < t.size, "it finished too early to test anything");
     settings.down_limit = 0;
-    engine.send(Command::Apply(settings.clone()));
+    engine.send(Command::Apply(Box::new(settings.clone())));
     let done = settings.download_dir.join("Renamed");
     let t = running(&engine, "the last move", &|t| {
         t.folder == done && t.status == Status::Seeding
@@ -962,7 +962,7 @@ fn important_torrents_and_files_come_first() {
     // A queued torrent can be paused, and then stays so when it is its turn.
     engine.send(Command::Pause(ids[0].clone()));
     settings.down_limit = 0;
-    engine.send(Command::Apply(settings));
+    engine.send(Command::Apply(Box::new(settings)));
     states(Status::Paused, Status::Seeding);
     engine.send(Command::Resume(ids[0].clone()));
     states(Status::Seeding, Status::Seeding);
@@ -1083,7 +1083,7 @@ fn a_wrong_proxy_or_a_missing_adapter_keeps_teal_offline() {
     settings.adapter = None;
     settings.proxy.on = true;
     settings.proxy.address = "http://127.0.0.1".into();
-    engine.send(Command::Apply(settings));
+    engine.send(Command::Apply(Box::new(settings)));
     failure("Write the proxy");
 }
 

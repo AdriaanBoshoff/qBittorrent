@@ -41,6 +41,8 @@ automatic update, but a newer installer updates an older copy.
 * Player window: `src/ui/player.rs`
 * Installer: `installer/src/ui.rs`, with pictures from
   `cargo run -p teal-setup --example preview -- pictures`
+* Web panel: `assets/web`. To see it with sample data, run
+  `cargo run --example web_panel -- some-empty-folder 8443`.
 * App icon: `src/ui/icon.rs`, then `cargo run --example icon`
 * Pictures of every screen, with sample data: `cargo run --example preview -- pictures`
 
@@ -60,7 +62,12 @@ automatic update, but a newer installer updates an older copy.
 * Outside its player, Teal opens folders but never a downloaded file.
 * Existing files are not overwritten unless you ask for it.
 * Tracker addresses that point to this PC or the home network are removed.
-* There is no remote control, telemetry, update check or web content.
+* There is no telemetry, update check or web content.
+* The web panel is off until you turn it on, and then only this PC can open it, unless you allow
+  other devices. It uses HTTPS with its own certificate, which is renewed by itself. Passwords are
+  stored as Argon2id hashes. Five wrong ones in a row mean a wait of 15 minutes. Addresses outside
+  your home network get no answer, unless you change the list. Keep it off the public internet:
+  don't open its port in your router.
 * Country, provider and VPN details of peers are looked up on your PC. Teal downloads the data only
   if you turn this on, so no website learns who you connect to.
 * Sharing can stop when a download finishes, or be off completely. "Never share" also refuses
@@ -79,7 +86,8 @@ automatic update, but a newer installer updates an older copy.
 * Know for certain who uses a VPN. The label comes from public lists of address ranges, which are
   never complete. "Datacenter" can also mean a VPN or a rented server.
 * Show everyone in a torrent. The Peers tab lists the people you are connected to.
-* Rename files or folders after a torrent is added.
+* Protect the saved proxy password from other programs in your Windows account. It is in Teal's
+  settings file as plain text.
 * Update VLC by itself. When VLC fixes a security problem, change the version and checksum in
   `player/get-vlc.ps1` and make a new package.
 * Show HDR films with their full colours, or use subtitles from a separate file.

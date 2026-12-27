@@ -7,10 +7,10 @@ use crate::{
     geo::{Details, Geo, GeoState},
     history::{self, History},
     moving::{self, Progress},
-    safety::{self, Review},
+    safety::{self, Review, SafeMagnet},
     settings::{self, Settings, Sharing},
     storage::{Layout, Layouts, Priority, Ratio, SafeStorageFactory, Temp},
-    stream,
+    stream, web,
 };
 use anyhow::{Context, Result, bail, ensure};
 use librqbit::{
@@ -29,7 +29,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    sync::{
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        oneshot,
+    },
     task::JoinHandle,
 };
 pub use tracker_comms::TrackerState;
@@ -52,6 +55,9 @@ pub enum Command {
     ReviewMagnet(String),
     CancelReview,
     Add(Box<NewTorrent>),
+    /// The same for the web panel, which gets its own answer.
+    ReviewFor(String, oneshot::Sender<Result<Review, String>>),
+    AddFor(Box<NewTorrent>, oneshot::Sender<Result<String, String>>),
     Pause(String),
     Resume(String),
     Remove {
@@ -94,7 +100,7 @@ pub enum Command {
     Watch(Option<String>),
     /// Says in the snapshot what one of these peers has of each file.
     WatchPeer(Option<SocketAddr>),
-    Apply(Settings),
+    Apply(Box<Settings>),
     Stop,
 }
 
@@ -332,6 +338,7 @@ pub struct Engine {
     pub link: Link,
     pub events: mpsc::Receiver<Event>,
     pub blocks: Arc<Blocks>,
+    pub web: Arc<web::Server>,
     snapshot: Arc<Mutex<Snapshot>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -348,6 +355,8 @@ impl Engine {
         let (commands, rx) = unbounded_channel();
         let (events_tx, events) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let link = Link(commands);
+        let web = web::Server::new(&data_dir, &settings, link.clone(), snapshot.clone());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(4)
@@ -365,15 +374,19 @@ impl Engine {
                 runtime.shutdown_timeout(Duration::from_secs(3));
             })?;
         Ok(Self {
-            link: Link(commands),
+            link,
             events,
             blocks,
+            web: Arc::new(web),
             snapshot,
             thread: Some(thread),
         })
     }
 
     pub fn send(&self, command: Command) {
+        if let Command::Apply(settings) = &command {
+            self.web.apply(settings);
+        }
         self.link.send(command);
     }
 
@@ -631,6 +644,7 @@ async fn run(
                     };
                     match command {
                         Some(Command::Apply(new)) => {
+                            let new = *new;
                             geo.turn(new.ip_details);
                             settings = new;
                             break;
@@ -638,7 +652,10 @@ async fn run(
                         None | Some(Command::Stop) => return,
                         Some(Command::CancelReview) => {}
                         Some(Command::Watch(id)) => watched = id,
-                        Some(Command::WatchPeer(_)) => {}
+                        // The web panel hears that its answer won't come.
+                        Some(
+                            Command::WatchPeer(_) | Command::ReviewFor(..) | Command::AddFor(..),
+                        ) => {}
                         Some(Command::ReviewFile(_) | Command::ReviewMagnet(_)) => {
                             out.event(Event::Reviewed(Err(
                                 "Teal is offline. Check the settings first.".into(),
@@ -674,72 +691,74 @@ async fn run(
         let own_address = settings.adapter.as_deref().and_then(adapters::address);
         let restart = loop {
             tokio::select! {
-                _ = tick.tick() => {
-                    if blocked != blocks.version() {
-                        blocked = blocks.version();
-                        worker.torrents().iter().for_each(|t| t.disconnect_blocked());
-                    }
-                    if let Some(name) = &settings.adapter
-                        && adapters::address(name) != own_address
-                    {
-                        break true;
-                    }
-                    worker.refresh(&mut totals, &geo, true).await;
-                    ticks += 1;
-                    if ticks % 30 == 0 {
-                        totals.save(&data_dir);
-                    }
-                    if ticks % 300 == 0 {
-                        totals.save_history(&data_dir);
-                    }
-                }
-                command = commands.recv() => match command {
-                    None | Some(Command::Stop) => break false,
-                    Some(Command::Apply(new)) => {
-                        let only_live = Settings {
-                            down_limit: new.down_limit,
-                            up_limit: new.up_limit,
-                            // Turning all uploads on or off needs a new session.
-                            sharing: if settings.sharing == Sharing::Never
-                                || new.sharing == Sharing::Never
-                            {
-                                settings.sharing
-                            } else {
-                                new.sharing
-                            },
-                            temp_dir: new.temp_dir.clone(),
-                            max_downloads: new.max_downloads,
-                            stop_at_ratio: new.stop_at_ratio,
-                            ratio: new.ratio,
-                            ip_details: new.ip_details,
-                            close_to_tray: new.close_to_tray,
-                            ..settings.clone()
-                        } == new;
-                        settings = new.clone();
-                        geo.turn(new.ip_details);
-                        if !only_live {
-                            break true;
-                        }
-                        let l = limits(&new);
-                        worker.session.ratelimits.set_download_bps(l.download_bps);
-                        worker.session.ratelimits.set_upload_bps(l.upload_bps);
-                        worker.settings = new;
-                        worker.failed.clear();
-                    }
-                    Some(Command::Watch(id)) => {
-                        if watched != id {
-                            watched = id;
-                            worker.watched = watched.clone();
-                            worker.traffic.clear();
-                            worker.refresh(&mut totals, &geo, false).await;
-                        }
-                    }
-                    Some(command) => {
-                        worker.handle(command, &mut totals).await;
-                        worker.refresh(&mut totals, &geo, false).await;
-                    }
-                }
-            }
+                           _ = tick.tick() => {
+                               if blocked != blocks.version() {
+                                   blocked = blocks.version();
+                                   worker.torrents().iter().for_each(|t| t.disconnect_blocked());
+                               }
+                               if let Some(name) = &settings.adapter
+                                   && adapters::address(name) != own_address
+                               {
+                                   break true;
+                               }
+                               worker.refresh(&mut totals, &geo, true).await;
+                               ticks += 1;
+                               if ticks % 30 == 0 {
+                                   totals.save(&data_dir);
+                               }
+                               if ticks % 300 == 0 {
+                                   totals.save_history(&data_dir);
+                               }
+                           }
+                           command = commands.recv() => match command {
+                               None | Some(Command::Stop) => break false,
+                               Some(Command::Apply(new)) => {
+            let new = *new;
+                                   let only_live = Settings {
+                                       down_limit: new.down_limit,
+                                       up_limit: new.up_limit,
+                                       // Turning all uploads on or off needs a new session.
+                                       sharing: if settings.sharing == Sharing::Never
+                                           || new.sharing == Sharing::Never
+                                       {
+                                           settings.sharing
+                                       } else {
+                                           new.sharing
+                                       },
+                                       web: new.web.clone(),
+                                       temp_dir: new.temp_dir.clone(),
+                                       max_downloads: new.max_downloads,
+                                       stop_at_ratio: new.stop_at_ratio,
+                                       ratio: new.ratio,
+                                       ip_details: new.ip_details,
+                                       close_to_tray: new.close_to_tray,
+                                       ..settings.clone()
+                                   } == new;
+                                   settings = new.clone();
+                                   geo.turn(new.ip_details);
+                                   if !only_live {
+                                       break true;
+                                   }
+                                   let l = limits(&new);
+                                   worker.session.ratelimits.set_download_bps(l.download_bps);
+                                   worker.session.ratelimits.set_upload_bps(l.upload_bps);
+                                   worker.settings = new;
+                                   worker.failed.clear();
+                               }
+                               Some(Command::Watch(id)) => {
+                                   if watched != id {
+                                       watched = id;
+                                       worker.watched = watched.clone();
+                                       worker.traffic.clear();
+                                       worker.refresh(&mut totals, &geo, false).await;
+                                   }
+                               }
+                               Some(command) => {
+                                   worker.handle(command, &mut totals).await;
+                                   worker.refresh(&mut totals, &geo, false).await;
+                               }
+                           }
+                       }
         };
         worker.cancel_review();
         worker.stop_moves().await;
@@ -855,6 +874,25 @@ impl Worker {
             Command::Add(new) => {
                 let result = self.add(*new).await;
                 self.out.event(Event::Added(result.map_err(explain)));
+                Ok(())
+            }
+            Command::AddFor(new, reply) => {
+                let _ = reply.send(self.add(*new).await.map_err(explain));
+                Ok(())
+            }
+            Command::ReviewFor(link, reply) => {
+                match self.check_magnet(&link) {
+                    Ok(magnet) => {
+                        let session = self.session.clone();
+                        let first_peers = self.settings.first_peers.clone();
+                        tokio::spawn(async move {
+                            let _ = reply.send(fetch(session, magnet, first_peers).await);
+                        });
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(explain(e)));
+                    }
+                }
                 Ok(())
             }
             Command::Pause(id) if self.moves.contains_key(&id) => self.resume_later(&id, false),
@@ -1158,45 +1196,25 @@ impl Worker {
         Ok(review)
     }
 
+    fn check_magnet(&self, link: &str) -> Result<SafeMagnet> {
+        let magnet = safety::review_magnet(link)?;
+        ensure!(
+            self.find(&magnet.info_hash).is_err(),
+            "This torrent is already in your list."
+        );
+        Ok(magnet)
+    }
+
     fn review_magnet(&mut self, link: String) {
         self.cancel_review();
-        let magnet = match safety::review_magnet(&link) {
-            Ok(m) if self.find(&m.info_hash).is_ok() => {
-                return self.out.event(Event::Reviewed(Err(
-                    "This torrent is already in your list.".into(),
-                )));
-            }
+        let magnet = match self.check_magnet(&link) {
             Ok(m) => m,
             Err(e) => return self.out.event(Event::Reviewed(Err(explain(e)))),
         };
         let (session, out) = (self.session.clone(), self.out.clone());
         let first_peers = self.settings.first_peers.clone();
         self.review = Some(tokio::spawn(async move {
-            // Fetches the file list only. Nothing is written to disk.
-            let options = AddTorrentOptions {
-                list_only: true,
-                initial_peers: Some(first_peers),
-                ..Default::default()
-            };
-            let fetch = session.add_torrent(AddTorrent::from_url(magnet.link), Some(options));
-            let review = match tokio::time::timeout(MAGNET_TIMEOUT, fetch).await {
-                Err(_) => Err("Nobody sharing this torrent answered within 3 minutes.".into()),
-                Ok(Err(e)) => Err(explain(e)),
-                Ok(Ok(AddTorrentResponse::ListOnly(found))) => {
-                    safety::review_torrent(&found.torrent_bytes, &magnet.trackers)
-                        .and_then(|mut r| {
-                            ensure!(
-                                r.info_hash == magnet.info_hash,
-                                "The torrent doesn't match its link."
-                            );
-                            r.dropped_trackers += magnet.dropped_trackers;
-                            Ok(r)
-                        })
-                        .map_err(explain)
-                }
-                Ok(Ok(_)) => Err("This torrent is already in your list.".into()),
-            };
-            out.event(Event::Reviewed(review));
+            out.event(Event::Reviewed(fetch(session, magnet, first_peers).await));
         }));
     }
 
@@ -1556,6 +1574,38 @@ impl Worker {
                 })
             })
             .collect()
+    }
+}
+
+/// Gets the file list of a magnet link from other people.
+async fn fetch(
+    session: Arc<Session>,
+    magnet: SafeMagnet,
+    first_peers: Vec<SocketAddr>,
+) -> Result<Review, String> {
+    // Fetches the file list only. Nothing is written to disk.
+    let options = AddTorrentOptions {
+        list_only: true,
+        initial_peers: Some(first_peers),
+        ..Default::default()
+    };
+    let fetch = session.add_torrent(AddTorrent::from_url(magnet.link), Some(options));
+    match tokio::time::timeout(MAGNET_TIMEOUT, fetch).await {
+        Err(_) => Err("Nobody sharing this torrent answered within 3 minutes.".into()),
+        Ok(Err(e)) => Err(explain(e)),
+        Ok(Ok(AddTorrentResponse::ListOnly(found))) => {
+            safety::review_torrent(&found.torrent_bytes, &magnet.trackers)
+                .and_then(|mut r| {
+                    ensure!(
+                        r.info_hash == magnet.info_hash,
+                        "The torrent doesn't match its link."
+                    );
+                    r.dropped_trackers += magnet.dropped_trackers;
+                    Ok(r)
+                })
+                .map_err(explain)
+        }
+        Ok(Ok(_)) => Err("This torrent is already in your list.".into()),
     }
 }
 

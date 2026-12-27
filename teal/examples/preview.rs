@@ -423,7 +423,7 @@ struct Preview {
     out: PathBuf,
 }
 
-const SCENES: [&str; 24] = [
+const SCENES: [&str; 25] = [
     "player",
     "player_waiting",
     "player_music",
@@ -436,6 +436,7 @@ const SCENES: [&str; 24] = [
     "settings_sharing",
     "settings_privacy",
     "settings_blocked",
+    "settings_web",
     "add",
     "choose",
     "rename",
@@ -477,6 +478,15 @@ impl Preview {
             "peers_no_details" => {
                 app.snapshot.geo = GeoState::Off;
                 app.snapshot.peers.iter_mut().for_each(|p| p.details = None);
+            }
+            "settings_web" => {
+                app.open_settings(Page::Web);
+                if let Some(Dialog::Settings(dialog)) = &mut app.dialog {
+                    dialog.web_status = teal::web::Status::Running {
+                        port: 8443,
+                        fingerprint: vec!["7A"; 32].join(":"),
+                    };
+                }
             }
             s if s.starts_with("settings") => app.open_settings(match s {
                 "settings_speed" => Page::Speed,
@@ -672,10 +682,12 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            let settings = Settings {
+            let mut settings = Settings {
                 download_dir: "C:\\Users\\me\\Downloads\\Torrents".into(),
                 ..Default::default()
             };
+            settings.web.on = true;
+            teal::web::set_user(&mut settings.web, "Sam", "only for this picture", true)?;
             Ok(Box::new(Preview {
                 app: App::new(None, PathBuf::new(), settings),
                 player: None,

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Teal</title>
+<link rel="icon" href="icon.ico">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+
+<main id="sign-in" hidden>
+  <form id="login">
+    <h1>Teal</h1>
+    <label>Name <input name="name" autocomplete="username" autocapitalize="none" required></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <p class="problem" role="alert"></p>
+    <button class="main">Sign in</button>
+  </form>
+</main>
+
+<div id="panel" hidden>
+  <header>
+    <h1>Teal</h1>
+    <p id="speed"></p>
+    <span id="who"></span>
+    <button id="add-button">Add torrent</button>
+    <button id="logout">Sign out</button>
+  </header>
+  <p id="notice" class="problem" role="alert"></p>
+  <ul id="torrents"></ul>
+  <p id="empty" hidden>No torrents yet.</p>
+</div>
+
+<dialog id="add">
+  <form id="find">
+    <h2>Add a torrent</h2>
+    <label>Magnet link <input name="magnet" placeholder="magnet:?xt=…" autocomplete="off"></label>
+    <label>Or a torrent file <input name="file" type="file" accept=".torrent"></label>
+    <p class="problem" role="alert"></p>
+    <div class="buttons"><button class="main">Continue</button><button type="button" class="close">Cancel</button></div>
+  </form>
+  <form id="choose" hidden>
+    <h2 id="found"></h2>
+    <p id="found-size"></p>
+    <ul id="found-files" class="files"></ul>
+    <p class="problem" role="alert"></p>
+    <div class="buttons"><button class="main">Download</button><button type="button" class="close">Cancel</button></div>
+  </form>
+</dialog>
+
+<dialog id="remove">
+  <form>
+    <h2>Remove torrent?</h2>
+    <p id="remove-name"></p>
+    <label class="check"><input type="checkbox" name="files"> Also delete the downloaded files</label>
+    <p class="problem" id="remove-warning"></p>
+    <div class="buttons"><button class="danger">Remove</button><button type="button" class="close">Cancel</button></div>
+  </form>
+</dialog>
+</html>

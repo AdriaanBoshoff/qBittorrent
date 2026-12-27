@@ -1,11 +1,12 @@
 //! The settings dialog: categories on the left, the choices of one of them on the right.
 
-use super::{blocked::BlockedPage, parts::*, theme::*};
+use super::{blocked::BlockedPage, parts::*, theme::*, web::WebPage};
 use crate::{
     adapters,
     autostart::Autostart,
     blocks::Blocks,
     settings::{self, Settings, Sharing},
+    web::Status,
 };
 use eframe::egui::{self, DragValue, Layout, RichText, ScrollArea, Ui, vec2};
 use std::{
@@ -22,14 +23,16 @@ pub enum Page {
     Sharing,
     Privacy,
     Blocked,
+    Web,
 }
 
-const PAGES: [(Page, &str); 5] = [
+const PAGES: [(Page, &str); 6] = [
     (Page::General, "General"),
     (Page::Speed, "Speed"),
     (Page::Sharing, "Sharing"),
     (Page::Privacy, "Privacy"),
     (Page::Blocked, "Block list"),
+    (Page::Web, "Web panel"),
 ];
 
 pub enum Outcome {
@@ -51,6 +54,9 @@ pub struct SettingsDialog {
     blocks: Arc<Blocks>,
     blocked: BlockedPage,
     adapters: BTreeMap<String, Vec<IpAddr>>,
+    web: WebPage,
+    /// Kept up to date by the window.
+    pub web_status: Status,
 }
 
 const SIZE: egui::Vec2 = vec2(760.0, 470.0);
@@ -90,6 +96,8 @@ impl SettingsDialog {
             blocks,
             blocked: BlockedPage::default(),
             adapters: adapters::all(),
+            web: WebPage::default(),
+            web_status: Status::Off,
         }
     }
 
@@ -99,6 +107,7 @@ impl SettingsDialog {
             || self.startup != self.startup_before
             || Path::new(&self.download_dir) != self.before.download_dir
             || self.temp() != self.before.temp_dir
+            || self.web.typed()
     }
 
     fn temp(&self) -> Option<PathBuf> {
@@ -141,6 +150,12 @@ impl SettingsDialog {
                                 Page::Sharing => self.sharing(ui),
                                 Page::Privacy => self.privacy(ui),
                                 Page::Blocked => self.blocked(ui),
+                                Page::Web => self.web.show(
+                                    ui,
+                                    &mut self.draft.web,
+                                    &self.before.web,
+                                    &self.web_status,
+                                ),
                             }
                         });
                 });
@@ -173,6 +188,16 @@ impl SettingsDialog {
         }
         if let Err(e) = self.draft.proxy.url() {
             self.page = Page::Privacy;
+            return Err(format!("{e:#}"));
+        }
+        if self.web.typed()
+            && let Err(e) = self.web.add(&mut self.draft.web)
+        {
+            self.page = Page::Web;
+            return Err(e);
+        }
+        if let Err(e) = self.draft.web.check() {
+            self.page = Page::Web;
             return Err(format!("{e:#}"));
         }
         self.draft.download_dir = folder;
@@ -378,13 +403,7 @@ impl SettingsDialog {
             );
             ui.horizontal(|ui| {
                 field(ui, &mut s.proxy.user, "Name (optional)", width / 2.0 - 28.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut s.proxy.password)
-                        .password(true)
-                        .hint_text("Password")
-                        .margin(egui::vec2(12.0, 8.0))
-                        .desired_width(width / 2.0 - 28.0),
-                );
+                password(ui, &mut s.proxy.password, "Password", width / 2.0 - 28.0);
             });
         }
         note(

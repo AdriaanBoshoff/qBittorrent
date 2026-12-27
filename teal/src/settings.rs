@@ -1,3 +1,4 @@
+use crate::web::WebPanel;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -80,6 +81,7 @@ pub struct Settings {
     pub proxy: Proxy,
     /// Uses only this network adapter, and stays offline without it.
     pub adapter: Option<String>,
+    pub web: WebPanel,
     /// Asks the router to open a port.
     pub open_port: bool,
     /// Zero picks a new port at each start.
@@ -119,6 +121,7 @@ impl Default for Settings {
             report_less: false,
             proxy: Proxy::default(),
             adapter: None,
+            web: WebPanel::default(),
             open_port: false,
             port: 0,
             blocklist: None,
@@ -187,12 +190,13 @@ const REQUEST: &str = "open.json";
 const QUIT: &str = "quit";
 
 /// Everything Teal keeps in its data folder.
-pub const DATA_FILES: [&str; 13] = [
+pub const DATA_FILES: [&str; 14] = [
     "settings.json",
     "layouts.json",
     "uploaded.json",
     "usage.json",
     "crash.log",
+    crate::web::CERTIFICATE,
     crate::blocks::FILE,
     crate::blocks::FOLDER,
     "history.json",

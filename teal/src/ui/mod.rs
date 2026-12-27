@@ -14,6 +14,7 @@ mod trackers;
 pub mod tray;
 mod tree;
 mod video;
+mod web;
 pub mod window;
 
 use crate::{
@@ -386,7 +387,7 @@ impl App {
         if self.blocks_seen != version {
             self.blocks_seen = version;
             if matches!(self.snapshot.health, Health::Failed(_)) {
-                self.send(Command::Apply(self.settings.clone()));
+                self.send(Command::Apply(Box::new(self.settings.clone())));
             }
         }
         let watch = (self.tab == Tab::Peers && !self.hidden)
@@ -923,7 +924,7 @@ impl App {
                         if let Err(e) = save(&self.settings_file, &self.settings) {
                             self.notice = Some(format!("{e:#}"));
                         }
-                        self.send(Command::Apply(self.settings.clone()));
+                        self.send(Command::Apply(Box::new(self.settings.clone())));
                     }
                     Some(peers::Action::Files(peer)) => {
                         let files = PeerFiles::new(&peer, &t.id);
@@ -1096,15 +1097,20 @@ impl App {
             }
             Dialog::PeerFiles(files) => keep = files.show(ui, &self.snapshot),
             Dialog::Ban(ban) => keep = ban.show(ui, &self.blocks),
-            Dialog::Settings(dialog) => match dialog.show(ui, &self.settings_file) {
-                settings::Outcome::Open => {}
-                settings::Outcome::Close => keep = false,
-                settings::Outcome::Saved(new) => {
-                    self.settings = *new;
-                    self.send(Command::Apply(self.settings.clone()));
-                    keep = false;
+            Dialog::Settings(dialog) => {
+                if let Some(engine) = &self.engine {
+                    dialog.web_status = engine.web.status();
                 }
-            },
+                match dialog.show(ui, &self.settings_file) {
+                    settings::Outcome::Open => {}
+                    settings::Outcome::Close => keep = false,
+                    settings::Outcome::Saved(new) => {
+                        self.settings = *new;
+                        self.send(Command::Apply(Box::new(self.settings.clone())));
+                        keep = false;
+                    }
+                }
+            }
         });
         if response.should_close() && !editing {
             keep = false;

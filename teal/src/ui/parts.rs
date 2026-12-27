@@ -83,12 +83,22 @@ pub fn dim(text: impl Into<String>) -> RichText {
 }
 
 pub fn field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
+    any_field(ui, text, hint, width, false)
+}
+
+/// The same with dots in place of the letters.
+pub fn password(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
+    any_field(ui, text, hint, width, true)
+}
+
+fn any_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32, hide: bool) -> Response {
     ui.scope(|ui| {
         let w = &mut ui.visuals_mut().widgets;
         w.inactive.bg_stroke = Stroke::new(1.0, OUTLINE);
         w.hovered.bg_stroke = Stroke::new(1.0, TEXT_DIM);
         ui.add(
             TextEdit::singleline(text)
+                .password(hide)
                 .hint_text(dim(hint))
                 .desired_width(width)
                 .margin(Margin::symmetric(12, 9)),
