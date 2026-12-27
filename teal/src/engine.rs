@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerOptions,
     ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
-    api::TorrentIdOrHash, limits::LimitsConfig, storage::StorageFactoryExt,
+    api::TorrentIdOrHash, limits::LimitsConfig, storage::StorageFactoryExt, tracker_comms,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,6 +28,7 @@ use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     task::JoinHandle,
 };
+pub use tracker_comms::TrackerState;
 
 const MAGNET_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -65,6 +66,10 @@ pub enum Command {
         file: usize,
         requests: stream::Requests,
     },
+    /// Asks the trackers of a torrent for peers again.
+    Reannounce(String),
+    /// Checks all files of a torrent again.
+    Recheck(String),
     /// Lists the peers of one torrent in the snapshot, or of none.
     Watch(Option<String>),
     Apply(Settings),
@@ -110,6 +115,10 @@ pub struct Torrent {
     pub peers: usize,
     /// How many of the peers have the whole torrent.
     pub seeders: usize,
+    /// Everyone that was found since the start, also when they never answered.
+    pub found: usize,
+    pub connecting: usize,
+    pub trackers: Vec<Tracker>,
     pub private: bool,
     pub folder: PathBuf,
     pub files: Arc<Vec<FileRow>>,
@@ -137,6 +146,46 @@ impl Torrent {
         } else {
             self.uploaded as f64 / self.size as f64
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Tracker {
+    /// Without the part that can hold a personal key.
+    pub name: String,
+    pub address: String,
+    /// The name leaves out a part of the address.
+    pub secret: bool,
+    pub state: TrackerState,
+    pub peers: Option<u32>,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    pub last: Option<Instant>,
+    pub next: Option<Instant>,
+}
+
+fn tracker(t: tracker_comms::TrackerStatus) -> Tracker {
+    let known = matches!(t.url.path(), "" | "/" | "/announce" | "/announce.php");
+    let secret = !known || t.url.query().is_some() || !t.url.username().is_empty();
+    let port = t.url.port().map_or(String::new(), |p| format!(":{p}"));
+    let host = t.url.host_str().unwrap_or_default();
+    let rest = if secret { "/…" } else { "" };
+    Tracker {
+        name: safety::clean(&format!("{}://{host}{port}{rest}", t.url.scheme())),
+        address: t.url.to_string(),
+        secret,
+        state: match t.state {
+            // The tracker chooses this text.
+            TrackerState::Failed(why) => {
+                TrackerState::Failed(safety::clean(&why).chars().take(200).collect())
+            }
+            other => other,
+        },
+        peers: t.peers,
+        seeders: t.seeders,
+        leechers: t.leechers,
+        last: t.last,
+        next: t.next,
     }
 }
 
@@ -194,6 +243,8 @@ pub struct Snapshot {
     pub watched: Option<String>,
     pub peers: Vec<Peer>,
     pub geo: GeoState,
+    /// How many computers the public peer search knows. `None` when it is off.
+    pub search: Option<usize>,
 }
 
 /// Sends commands to the engine, also from another window.
@@ -659,6 +710,8 @@ impl Worker {
                 Ok(t) => self.session.unpause(&t).await,
                 Err(e) => Err(e),
             },
+            Command::Reannounce(id) => self.find(&id).map(|t| t.shared().board.ask_again()),
+            Command::Recheck(id) => self.find(&id).and_then(|t| self.session.recheck(&t)),
             Command::Select { id, files, on } => self.select(&id, &files, on).await,
             Command::Read { id, file, requests } => self.read(&id, file, requests),
             Command::Remove { id, delete_files } => self.remove(&id, delete_files, totals).await,
@@ -887,14 +940,14 @@ impl Worker {
                     files
                 }
             };
-            let (down, up, peers, seeders) = stats.live.as_ref().map_or((0, 0, 0, 0), |l| {
-                (
-                    l.download_speed.as_bytes(),
-                    l.upload_speed.as_bytes(),
-                    l.snapshot.peer_stats.live as usize,
-                    l.snapshot.peer_stats.live_seeders as usize,
-                )
-            });
+            let live = stats.live.as_ref();
+            let down = live.map_or(0, |l| l.download_speed.as_bytes());
+            let up = live.map_or(0, |l| l.upload_speed.as_bytes());
+            let (mut peers, mut seeders, mut found, mut connecting) = (0, 0, 0, 0);
+            if let Some(p) = live.map(|l| &l.snapshot.peer_stats) {
+                (peers, seeders) = (p.live as usize, p.live_seeders as usize);
+                (found, connecting) = (p.seen as usize, (p.connecting + p.queued) as usize);
+            }
             let history = totals.history.entry(id.clone()).or_default();
             if record {
                 Arc::make_mut(history).add(history::now(), down);
@@ -917,6 +970,9 @@ impl Worker {
                     uploaded,
                     peers,
                     seeders,
+                    found,
+                    connecting,
+                    trackers: t.shared().board.rows().into_iter().map(tracker).collect(),
                     private: t.with_metadata(|m| m.info.info().private).unwrap_or(false),
                     folder: t.output_folder().to_owned(),
                     files,
@@ -938,6 +994,10 @@ impl Worker {
         s.peers = peers_now;
         s.watched = self.watched.clone();
         s.geo = geo.state();
+        s.search = self.session.get_dht().map(|dht| {
+            let stats = dht.stats();
+            stats.routing_table_size + stats.routing_table_size_v6
+        });
         drop(s);
         (self.out.wake)();
     }

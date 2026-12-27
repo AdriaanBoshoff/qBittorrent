@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use teal::{
-    engine::{FileRow, Health, Peer, Snapshot, Status, Torrent, Usage},
+    engine::{FileRow, Health, Peer, Snapshot, Status, Torrent, Tracker, TrackerState, Usage},
     geo::{Details, GeoState, Network},
     history::{History, Period},
     safety::{Review, ReviewFile, risk},
@@ -72,12 +72,46 @@ fn torrent(
         uploaded: (size as f64 * ratio) as u64,
         peers: 48,
         seeders: 31,
+        found: 212,
+        connecting: 3,
+        trackers: trackers(),
         private: false,
         folder: PathBuf::from("C:\\Users\\me\\Downloads\\Torrents"),
         file_have: files.iter().map(|f| (f.len as f64 * have) as u64).collect(),
         files: Arc::new(files),
         history: Arc::new(history),
     }
+}
+
+fn trackers() -> Vec<Tracker> {
+    let now = std::time::Instant::now();
+    let row = |name: &str, state, numbers: Option<(u32, u32, u32)>, next| Tracker {
+        name: name.into(),
+        address: name.into(),
+        secret: name.ends_with('…'),
+        state,
+        peers: numbers.map(|n| n.0),
+        seeders: numbers.map(|n| n.1),
+        leechers: numbers.map(|n| n.2),
+        last: Some(now),
+        next: Some(now + std::time::Duration::from_secs(next)),
+    };
+    let failed = TrackerState::Failed("the server answered with error 503".into());
+    vec![
+        row(
+            "https://torrent.example.com",
+            TrackerState::Working,
+            Some((50, 812, 34)),
+            1740,
+        ),
+        row(
+            "udp://tracker.example.org:1337",
+            TrackerState::Asking,
+            None,
+            0,
+        ),
+        row("https://private.example.net/…", failed, None, 38),
+    ]
 }
 
 /// The addresses come from ranges that are reserved for examples.
@@ -164,6 +198,7 @@ fn sample() -> Snapshot {
             up: 963_000_000_000,
         },
         geo: GeoState::Ready,
+        search: Some(312),
         watched: Some("ubuntu-26.04-desktop-amd64.iso".into()),
         peers: peers(),
         torrents: vec![
@@ -346,7 +381,7 @@ struct Preview {
     frame: u32,
 }
 
-const SCENES: [&str; 15] = [
+const SCENES: [&str; 16] = [
     "player",
     "player_waiting",
     "player_music",
@@ -354,6 +389,7 @@ const SCENES: [&str; 15] = [
     "files",
     "peers",
     "peers_no_details",
+    "trackers",
     "settings_end",
     "add",
     "choose",
@@ -372,6 +408,7 @@ impl Preview {
         app.tab = match SCENES[self.scene] {
             "files" => Tab::Files,
             s if s.starts_with("peers") => Tab::Peers,
+            "trackers" => Tab::Trackers,
             _ => Tab::Overview,
         };
         app.dialog = None;
@@ -445,6 +482,10 @@ impl eframe::App for Preview {
         }
         self.frame += 1;
         let ctx = ui.ctx();
+        // The last picture needs some time to be saved.
+        let next = SCENES.get(self.scene + 1);
+        let last =
+            next.is_none_or(|s| !s.starts_with(&std::env::args().nth(2).unwrap_or_default()));
         if self.frame == 20 {
             let file = self.out.join(format!("{}.png", SCENES[self.scene]));
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::ScreenshotCallback::new(
@@ -455,7 +496,7 @@ impl eframe::App for Preview {
                 },
             )));
         }
-        if self.frame == 30 {
+        if self.frame == if last { 120 } else { 30 } {
             (self.scene, self.frame) = (self.scene + 1, 0);
             if self.scene == SCENES.len() {
                 self.scene = 0;

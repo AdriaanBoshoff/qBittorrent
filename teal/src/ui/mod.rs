@@ -7,21 +7,23 @@ pub mod parts;
 pub mod peers;
 pub mod player;
 pub mod theme;
+mod trackers;
 pub mod tray;
 mod tree;
 mod video;
 pub mod window;
 
 use crate::{
+    activity::activity,
     engine::{Command, Engine, Event, Health, Snapshot, Status, Torrent, Usage},
     history::{POINTS, Period},
     settings::{self, Settings, Sharing},
 };
 use add::{Action, AddDialog, Draft};
 use eframe::egui::{
-    self, Align, Align2, CentralPanel, Color32, Context, DragValue, FontId, Frame, Id, Key, Label,
-    Layout, Margin, Modal, Panel, Rect, RichText, Role, ScrollArea, Sense, Shape, Stroke, Ui,
-    ViewportCommand, WidgetInfo, pos2, vec2,
+    self, Align, Align2, Button, CentralPanel, Color32, Context, DragValue, FontId, Frame, Id, Key,
+    Label, Layout, Margin, Modal, Panel, Rect, RichText, Role, ScrollArea, Sense, Shape, Stroke,
+    Ui, ViewportCommand, WidgetInfo, pos2, vec2,
 };
 use parts::*;
 use player::{Playback, Volume};
@@ -66,6 +68,7 @@ pub enum Tab {
     Overview,
     Files,
     Peers,
+    Trackers,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -610,6 +613,25 @@ impl App {
                             self.open_folder(&t.folder);
                             ui.close();
                         }
+                        ui.separator();
+                        let on = matches!(t.status, Status::Downloading | Status::Seeding)
+                            && !t.trackers.is_empty();
+                        if ui
+                            .add_enabled(on, Button::new("Ask trackers again"))
+                            .clicked()
+                        {
+                            self.send(Command::Reannounce(t.id.clone()));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(t.status != Status::Checking, Button::new("Check files"))
+                            .on_hover_text("Reads all files again and downloads damaged parts.")
+                            .clicked()
+                        {
+                            self.send(Command::Recheck(t.id.clone()));
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui.button("Remove…").clicked() {
                             self.ask_remove(t);
                             ui.close();
@@ -652,7 +674,13 @@ impl App {
         cell(
             ui,
             cells[5],
-            text(t.seconds_left().map(duration).unwrap_or_default()),
+            match t.seconds_left() {
+                Some(left) => text(duration(left)),
+                None if t.status == Status::Downloading => {
+                    dim(activity(t, self.snapshot.search.is_some()).short)
+                }
+                None => dim(""),
+            },
         );
     }
 
@@ -718,6 +746,7 @@ impl App {
                 }
                 for (tab, name) in [
                     (Tab::Files, "Files"),
+                    (Tab::Trackers, "Trackers"),
                     (Tab::Peers, "Peers"),
                     (Tab::Overview, "Overview"),
                 ] {
@@ -753,16 +782,23 @@ impl App {
                 }
                 return;
             }
+            Tab::Trackers => {
+                if let Some(command) = trackers::show(ui, t, &self.snapshot) {
+                    self.send(command);
+                }
+                return;
+            }
             Tab::Overview => {}
         }
+        let now = activity(t, self.snapshot.search.is_some()).long;
         // The graph uses the space below the text, if there is enough of it.
-        if ui.available_height() > 235.0 {
-            overview(ui, t);
+        if ui.available_height() > 265.0 {
+            overview(ui, t, now);
             ui.add_space(10.0);
             graph(ui, t, &mut self.period);
         } else {
             ui.columns(2, |columns| {
-                overview(&mut columns[0], t);
+                overview(&mut columns[0], t, now);
                 graph(&mut columns[1], t, &mut self.period);
             });
         }
@@ -1064,7 +1100,7 @@ fn runs(t: &Torrent) -> bool {
 
 fn state(t: &Torrent) -> String {
     match t.status {
-        Status::Checking => "Checking".into(),
+        Status::Checking => format!("Checking {}%", (t.progress() * 100.0).floor()),
         Status::Downloading => format!("{}%", (t.progress() * 100.0).floor()),
         Status::Seeding => format!("Seeding, ratio {:.2}", t.ratio()),
         Status::Paused => "Paused".into(),
@@ -1074,11 +1110,14 @@ fn state(t: &Torrent) -> String {
 }
 
 /// What there is to say about a torrent.
-fn overview(ui: &mut Ui, t: &Torrent) {
+fn overview(ui: &mut Ui, t: &Torrent, now: String) {
     if let Some(error) = &t.error {
         ui.colored_label(DANGER, error);
     }
-    let have = if t.have == t.size {
+    ui.label(RichText::new(now).font(semibold(15.0)));
+    let have = if t.status == Status::Checking {
+        format!("{} of {} checked", size(t.have), size(t.size))
+    } else if t.have == t.size {
         format!("{} downloaded", size(t.size))
     } else {
         format!("{} of {} downloaded", size(t.have), size(t.size))

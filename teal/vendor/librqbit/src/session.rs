@@ -70,7 +70,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
-use tracker_comms::{TrackerComms, UdpTrackerClient};
+use tracker_comms::{TrackerBoard, TrackerComms, UdpTrackerClient};
 
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
@@ -1080,6 +1080,14 @@ impl Session {
                 debug!("error pausing torrent: {e:#}");
             }
         }
+        // Teal: the trackers get a moment to hear that this PC stops.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..30 {
+            if tracker_comms::pending_goodbyes() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         self.cancellation_token.cancel();
         // this sucks, but hopefully will be enough
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1241,6 +1249,7 @@ impl Session {
         } = add_res;
 
         let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
+        let board = Arc::new(TrackerBoard::new(&self.used_trackers(&trackers, private)));
 
         let make_peer_rx = || {
             self.make_peer_rx(
@@ -1250,6 +1259,7 @@ impl Session {
                 opts.force_tracker_interval,
                 opts.initial_peers.clone().unwrap_or_default(),
                 private,
+                board.clone(),
             )
         };
 
@@ -1356,6 +1366,8 @@ impl Session {
                 span,
                 info_hash,
                 trackers: trackers.into_iter().collect(),
+                board: board.clone(),
+                files_created: Default::default(),
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
                 storage_factory,
@@ -1535,18 +1547,36 @@ impl Session {
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
             is_private,
+            t.shared().board.clone(),
         )
+    }
+
+    fn used_trackers(&self, trackers: &[url::Url], is_private: bool) -> Vec<url::Url> {
+        if self.disable_trackers {
+            return Vec::new();
+        }
+        let mut trackers = trackers.to_vec();
+        if is_private {
+            // Private trackers are not fully implemented, so using only the first one.
+            trackers.truncate(1);
+        } else {
+            trackers.extend(self.trackers.iter().cloned());
+        }
+        let mut seen = HashSet::new();
+        trackers.retain(|t| seen.insert(t.clone()));
+        trackers
     }
 
     // Get a peer stream from both DHT and trackers.
     fn make_peer_rx(
         self: &Arc<Self>,
         info_hash: Id20,
-        mut trackers: Vec<url::Url>,
+        trackers: Vec<url::Url>,
         announce: bool,
         force_tracker_interval: Option<Duration>,
         initial_peers: Vec<SocketAddr>,
         is_private: bool,
+        board: Arc<TrackerBoard>,
     ) -> Option<PeerStream> {
         let dht_rx = if is_private {
             None
@@ -1564,19 +1594,12 @@ impl Session {
             })
         };
 
-        if self.disable_trackers {
-            trackers.clear();
-        }
-
-        if is_private && trackers.len() > 1 {
-            warn!(
-                ?info_hash,
-                "private trackers are not fully implemented, so using only the first tracker"
-            );
-            trackers.truncate(1);
-        } else if !self.disable_trackers {
-            trackers.extend(self.trackers.iter().cloned());
-        }
+        // The ones on the board, so that both always match.
+        let trackers: Vec<_> = if trackers.is_empty() && self.trackers.is_empty() {
+            Vec::new()
+        } else {
+            board.rows().into_iter().map(|r| r.url).collect()
+        };
 
         let tracker_rx_stats = PeerRxTorrentInfo {
             info_hash,
@@ -1591,6 +1614,7 @@ impl Session {
             self.announce_port().unwrap_or(4240),
             self.reqwest_client.clone(),
             self.udp_tracker_client.clone(),
+            board,
         );
 
         let initial_peers_rx = if initial_peers.is_empty() {
@@ -1626,6 +1650,13 @@ impl Session {
         handle.start(peer_rx, false)?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
+    }
+
+    /// Teal: checks all files again, whatever was known about them.
+    pub fn recheck(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        let paused = handle.is_paused();
+        let peer_rx = (!paused).then(|| self.make_peer_rx_managed_torrent(handle, true));
+        handle.recheck(peer_rx.flatten(), paused)
     }
 
     pub async fn update_only_files(

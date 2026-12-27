@@ -184,6 +184,10 @@ pub struct ManagedTorrentShared {
     pub info_hash: Id20,
     pub(crate) spawner: BlockingSpawner,
     pub trackers: HashSet<url::Url>,
+    /// Teal: what the trackers answered.
+    pub board: Arc<tracker_comms::TrackerBoard>,
+    /// Teal: the files of this torrent may exist, because it made them itself.
+    pub(crate) files_created: std::sync::atomic::AtomicBool,
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
@@ -466,6 +470,27 @@ impl ManagedTorrent {
             Some(g),
             cancellation_token,
         )
+    }
+
+    /// Teal: see `Session::recheck`.
+    pub(crate) fn recheck(
+        self: &Arc<Self>,
+        peer_rx: Option<PeerStream>,
+        paused: bool,
+    ) -> anyhow::Result<()> {
+        {
+            let mut g = self.locked.write();
+            match &g.state {
+                ManagedTorrentState::Live(live) => {
+                    live.pause()?;
+                }
+                ManagedTorrentState::Paused(_) | ManagedTorrentState::Error(_) => {}
+                _ => bail!("the files are being checked already"),
+            }
+            // Starting after an error always checks everything.
+            g.state = ManagedTorrentState::Error(anyhow::anyhow!("checking again"));
+        }
+        self.start(peer_rx, paused)
     }
 
     pub fn is_paused(&self) -> bool {

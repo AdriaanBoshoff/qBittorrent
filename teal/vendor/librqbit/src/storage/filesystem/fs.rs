@@ -153,7 +153,11 @@ impl TorrentStorage for FilesystemStorage {
                 continue;
             };
             std::fs::create_dir_all(full_path.parent().context("bug: no parent")?)?;
-            let f = if shared.options.allow_overwrite {
+            let f = if shared.options.allow_overwrite
+                || shared
+                    .files_created
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
                 OpenOptions::new()
                     .create(true)
                     .truncate(false)
@@ -179,6 +183,9 @@ impl TorrentStorage for FilesystemStorage {
         }
 
         self.opened_files = files;
+        shared
+            .files_created
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 }
