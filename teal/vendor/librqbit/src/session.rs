@@ -75,6 +75,8 @@ use tracker_comms::{TrackerBoard, TrackerComms, UdpTrackerClient};
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
 pub type TorrentId = usize;
+/// Teal: true when an address is blocked.
+pub type Blocked = Arc<dyn Fn(std::net::IpAddr) -> bool + Send + Sync>;
 
 struct ParsedTorrentFile {
     meta: TorrentMetaV1Owned,
@@ -140,6 +142,7 @@ pub struct Session {
 
     pub blocklist: IpRanges,
     pub allowlist: Option<IpRanges>,
+    pub(crate) blocked: Option<Blocked>,
 
     // Monitoring / tracing / logging
     pub(crate) stats: Arc<SessionStats>,
@@ -467,6 +470,8 @@ pub struct SessionOptions {
 
     pub blocklist_url: Option<String>,
     pub allowlist_url: Option<String>,
+    /// Teal: says for each address if it is blocked.
+    pub blocked: Option<Blocked>,
 
     // The list of tracker URLs to always use for each torrent.
     pub trackers: HashSet<url::Url>,
@@ -507,6 +512,7 @@ impl Default for SessionOptions {
             ratelimits: LimitsConfig::default(),
             blocklist_url: None,
             allowlist_url: None,
+            blocked: None,
             trackers: HashSet::new(),
             peer_limit: None,
             #[cfg(feature = "disable-upload")]
@@ -818,6 +824,7 @@ impl Session {
                 _disable_upload: opts.disable_upload,
                 blocklist,
                 allowlist,
+                blocked: opts.blocked,
                 lsd,
             });
 
@@ -921,7 +928,7 @@ impl Session {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let incoming_ip = addr.ip();
-        if self.blocklist.has(incoming_ip) {
+        if self.is_blocked(incoming_ip) {
             self.stats
                 .counters
                 .blocked_incoming
@@ -1026,6 +1033,10 @@ impl Session {
     ) -> anyhow::Result<()> {
         let pf = librqbit_upnp::UpnpPortForwarder::new(vec![port], None, bind_device)?;
         pf.run_forever().await
+    }
+
+    pub(crate) fn is_blocked(&self, ip: std::net::IpAddr) -> bool {
+        self.blocklist.has(ip) || self.blocked.as_ref().is_some_and(|b| b(ip))
     }
 
     pub fn get_dht(&self) -> Option<&Dht> {
@@ -1622,12 +1633,22 @@ impl Session {
         } else {
             Some(futures::stream::iter(initial_peers))
         };
-        merge_two_optional_streams(
+        let peers = merge_two_optional_streams(
             merge_two_optional_streams(
                 merge_two_optional_streams(dht_rx, tracker_rx),
                 initial_peers_rx,
             ),
             lsd_rx,
+        )?;
+        let session = Arc::downgrade(self);
+        Some(
+            peers
+                .filter(move |addr| {
+                    let session = session.upgrade();
+                    let ok = session.is_some_and(|s| !s.is_blocked(addr.ip()));
+                    std::future::ready(ok)
+                })
+                .boxed(),
         )
     }
 

@@ -6,6 +6,7 @@ use anyhow::{Result, anyhow};
 use eframe::egui;
 use teal::{
     autostart::HIDDEN,
+    blocks::Blocks,
     engine::Engine,
     settings,
     ui::{App, icon, theme, tray::Tray, window},
@@ -39,7 +40,15 @@ fn run() -> Result<()> {
         return settings::send_request(&data, &argument);
     };
     let file = data.join("settings.json");
-    let settings = settings::load_settings(&file)?;
+    let mut settings = settings::load_settings(&file)?;
+    // Older versions used the list where it was. Now Teal keeps its own copy.
+    if let Some(list) = &settings.blocklist
+        && list.is_file()
+        && Blocks::open(&data).import(list).is_ok()
+    {
+        settings.blocklist = None;
+        settings::save(&file, &settings)?;
+    }
     let _ = settings::take_request(&file);
     settings::take_quit(&file);
 

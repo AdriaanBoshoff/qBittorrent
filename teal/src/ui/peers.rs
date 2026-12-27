@@ -152,14 +152,20 @@ fn row(
     response
 }
 
-/// Returns true when the user asks for IP details.
+pub enum Action {
+    /// Turn on the IP details.
+    Details,
+    Ban(Box<Peer>),
+}
+
 pub fn show(
     ui: &mut Ui,
     t: &Torrent,
     snapshot: &Snapshot,
     order: &mut Option<(Column, bool)>,
-) -> bool {
+) -> Option<Action> {
     let mut wanted = false;
+    let mut action = None;
     let mut peers = if snapshot.watched.as_ref() == Some(&t.id) {
         snapshot.peers.clone()
     } else {
@@ -207,7 +213,7 @@ pub fn show(
 
     if !matches!(t.status, Status::Downloading | Status::Seeding) {
         ui.label(dim("Peers are shown while the torrent is running."));
-        return wanted;
+        return wanted.then_some(Action::Details);
     }
 
     let columns: &[_] = if snapshot.geo == GeoState::Ready {
@@ -233,7 +239,7 @@ pub fn show(
         } else {
             "Nobody is connected yet."
         }));
-        return wanted;
+        return wanted.then_some(Action::Details);
     }
     ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -249,8 +255,16 @@ pub fn show(
                         ui.ctx().copy_text(p.address.to_string());
                         ui.close();
                     }
+                    if ui.button("Ban…").clicked() {
+                        action = Some(Action::Ban(Box::new(p.clone())));
+                        ui.close();
+                    }
                 });
             }
         });
-    wanted
+    if wanted {
+        Some(Action::Details)
+    } else {
+        action
+    }
 }

@@ -472,6 +472,13 @@ impl ManagedTorrent {
         )
     }
 
+    /// Teal: see `SessionOptions::blocked`.
+    pub fn disconnect_blocked(&self) {
+        if let Some(live) = self.live() {
+            live.disconnect_blocked();
+        }
+    }
+
     /// Teal: see `Session::recheck`.
     pub(crate) fn recheck(
         self: &Arc<Self>,

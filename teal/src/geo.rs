@@ -289,19 +289,28 @@ async fn keep_current(folder: PathBuf, shared: Arc<Mutex<Shared>>) {
 }
 
 /// The year and month, in UTC. `months_ago` counts back.
+/// Year, month and day of a day number since 1970, with Howard Hinnant's algorithm.
+pub fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (
+        yoe + era * 400 + i64::from(m <= 2),
+        m,
+        doy - (153 * mp + 2) / 5 + 1,
+    )
+}
+
 fn month(now: SystemTime, months_ago: i64) -> String {
     let days = now
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
         / 86_400;
-    // Howard Hinnant's algorithm for turning a day number into a date.
-    let z = days + 719_468;
-    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let mp = (5 * (doe - (365 * yoe + yoe / 4 - yoe / 100)) + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (y, m, _) = civil(days);
     let index = y * 12 + m - 1 - months_ago;
     format!("{}-{:02}", index.div_euclid(12), index.rem_euclid(12) + 1)
 }
@@ -430,6 +439,8 @@ mod tests {
     fn counts_months() {
         let day = |d: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(d * 86_400);
         assert_eq!(month(day(0), 0), "1970-01");
+        assert_eq!(civil(19_782), (2024, 2, 29));
+        assert_eq!(civil(20_819), (2027, 1, 1));
         // 2024-02-29, 2026-12-31 and 2027-01-01
         assert_eq!(month(day(19_782), 0), "2024-02");
         assert_eq!(month(day(20_818), 0), "2026-12");

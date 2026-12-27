@@ -1,12 +1,16 @@
 //! The settings dialog: categories on the left, the choices of one of them on the right.
 
-use super::{parts::*, theme::*};
+use super::{blocked::BlockedPage, parts::*, theme::*};
 use crate::{
     autostart::Autostart,
+    blocks::Blocks,
     settings::{self, Settings, Sharing},
 };
 use eframe::egui::{self, DragValue, Layout, RichText, ScrollArea, Ui, vec2};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
@@ -39,6 +43,8 @@ pub struct SettingsDialog {
     startup: bool,
     startup_before: bool,
     error: Option<String>,
+    blocks: Arc<Blocks>,
+    blocked: BlockedPage,
 }
 
 const SIZE: egui::Vec2 = vec2(760.0, 470.0);
@@ -58,7 +64,7 @@ fn heading(ui: &mut Ui, text: &str) {
 }
 
 impl SettingsDialog {
-    pub fn new(settings: &Settings) -> Self {
+    pub fn new(settings: &Settings, blocks: Arc<Blocks>) -> Self {
         let startup = Autostart::default().is_on();
         Self {
             page: Page::General,
@@ -68,6 +74,8 @@ impl SettingsDialog {
             startup,
             startup_before: startup,
             error: None,
+            blocks,
+            blocked: BlockedPage::default(),
         }
     }
 
@@ -287,24 +295,17 @@ impl SettingsDialog {
     }
 
     fn blocked(&mut self, ui: &mut Ui) {
-        let s = &mut self.draft;
-        ui.label(dim(
-            "Blocks known addresses. If the file goes missing, Teal stays offline.",
-        ));
-        ui.horizontal(|ui| {
-            if secondary(ui, "Choose file…", true).clicked()
-                && let Some(file) = rfd::FileDialog::new()
-                    .add_filter("Blocklists", &["p2p", "txt", "gz", "dat"])
-                    .pick_file()
-            {
-                s.blocklist = Some(file);
+        if let Some(old) = self.draft.blocklist.clone() {
+            let text = format!(
+                "The list {} is missing, so Teal stays offline.",
+                old.display()
+            );
+            ui.add(egui::Label::new(RichText::new(text).color(DANGER)).wrap());
+            if secondary(ui, "Go on without this list", true).clicked() {
+                self.draft.blocklist = None;
             }
-            if s.blocklist.is_some() && secondary(ui, "Turn off", true).clicked() {
-                s.blocklist = None;
-            }
-            let name = s.blocklist.as_ref().map(|p| p.display().to_string());
-            ui.add(egui::Label::new(dim(name.unwrap_or_else(|| "None".into()))).truncate());
-        });
+        }
+        self.blocked.show(ui, &self.blocks);
     }
 }
 

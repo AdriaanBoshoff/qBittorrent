@@ -155,6 +155,27 @@ pub fn progress(ui: &mut Ui, width: f32, fraction: f32, color: Color32) {
     });
 }
 
+pub fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The day of a time in seconds since 1970, such as "27 Dec 2026".
+pub fn date(time: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (year, month, day) = crate::geo::civil((time / 86_400) as i64);
+    format!("{day} {} {year}", MONTHS[(month - 1) as usize])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

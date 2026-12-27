@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 use teal::{
+    blocks::{Rule, person},
     engine::{Command, Engine, Event, Health, NewTorrent, Status, Torrent},
     safety::Review,
     settings::{Settings, Sharing},
@@ -432,6 +433,16 @@ fn shares_while_downloading(sharing: Sharing) -> (u64, u64) {
     wait("the list to empty", || {
         engine.snapshot().peers.is_empty().then_some(())
     });
+
+    // A banned peer goes at once, and can't come back.
+    engine
+        .blocks
+        .add(Rule::new(person(seeder.address.ip()), "test", None))
+        .unwrap();
+    let peers = || engine.snapshot().torrents[0].peers;
+    wait("the ban", || (peers() == 0).then_some(()));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(peers(), 0);
     engine.stop();
     (got, t.uploaded)
 }

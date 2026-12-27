@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use teal::{
+    blocks::{Blocks, Rule, parse},
     engine::{FileRow, Health, Peer, Snapshot, Status, Torrent, Tracker, TrackerState, Usage},
     geo::{Details, GeoState, Network},
     history::{History, Period},
@@ -20,6 +21,7 @@ use teal::{
     ui::{
         App, Dialog, Page, Tab,
         add::{AddDialog, Draft},
+        blocked::BanDialog,
         player::{Playback, Volume},
         theme,
     },
@@ -84,6 +86,28 @@ fn torrent(
         files: Arc::new(files),
         history: Arc::new(history),
     }
+}
+
+fn blocks(out: &std::path::Path) -> Arc<Blocks> {
+    let folder = out.join("data");
+    std::fs::create_dir_all(&folder).unwrap();
+    let blocks = Blocks::open(&folder);
+    let ban = |ip: &str, reason: &str, until: Option<u64>| {
+        blocks
+            .add(Rule::new(parse(ip).unwrap(), reason, until))
+            .unwrap();
+    };
+    ban("198.51.100.0/24", "", None);
+    ban("2001:db8:4f1:22::/64", "Sends broken data", None);
+    ban(
+        "203.0.113.24",
+        "Only takes, never gives",
+        Some(teal::history::now() + 80_000),
+    );
+    let list = out.join("level1.txt");
+    std::fs::write(&list, "a:192.0.2.0-192.0.2.9\nb:192.0.2.20-192.0.2.29\n").unwrap();
+    blocks.import(&list).unwrap();
+    Arc::new(blocks)
 }
 
 fn trackers() -> Vec<Tracker> {
@@ -382,7 +406,7 @@ struct Preview {
     out: PathBuf,
 }
 
-const SCENES: [&str; 19] = [
+const SCENES: [&str; 20] = [
     "player",
     "player_waiting",
     "player_music",
@@ -400,12 +424,14 @@ const SCENES: [&str; 19] = [
     "rename",
     "settings",
     "remove",
+    "ban",
     "empty",
     "main_tall",
 ];
 
 impl Preview {
     fn set_scene(&mut self, scene: &str) {
+        self.app.blocks = blocks(&self.out);
         let app = &mut self.app;
         app.snapshot = sample();
         app.selected = Some(app.snapshot.torrents[0].id.clone());
@@ -438,6 +464,15 @@ impl Preview {
                 "settings_blocked" => Page::Blocked,
                 _ => Page::General,
             }),
+            "ban" => {
+                let peer = app
+                    .snapshot
+                    .peers
+                    .iter()
+                    .find(|p| p.address.is_ipv6())
+                    .unwrap();
+                app.dialog = Some(Dialog::Ban(Box::new(BanDialog::new(peer, "Sintel"))));
+            }
             "remove" => {
                 let t = &app.snapshot.torrents[0];
                 app.dialog = Some(Dialog::Remove {

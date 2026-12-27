@@ -8,6 +8,8 @@ Changes made for Teal:
 * `src/torrent_state/live/peer/stats/snapshot.rs`: `PeerStats` also reports `pieces` and `seeder`.
 * `src/storage`, `src/torrent_state/live/mod.rs`: a finished file is reopened read-only, so that
   Windows can start it while Teal shares it.
+* `SessionOptions::blocked` decides about each address, also while a magnet link is looked up,
+  and `ManagedTorrent::disconnect_blocked` closes connections that are open already.
 * `src/session.rs`, `src/torrent_state/mod.rs`: a torrent keeps a list with the state of its
   trackers, `Session::recheck` checks all files again, and `Session::stop` gives trackers a
   moment to hear that Teal stops.

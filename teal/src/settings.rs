@@ -116,12 +116,14 @@ const REQUEST: &str = "open.json";
 const QUIT: &str = "quit";
 
 /// Everything Teal keeps in its data folder.
-pub const DATA_FILES: [&str; 11] = [
+pub const DATA_FILES: [&str; 13] = [
     "settings.json",
     "layouts.json",
     "uploaded.json",
     "usage.json",
     "crash.log",
+    crate::blocks::FILE,
+    crate::blocks::FOLDER,
     "history.json",
     "drawing",
     REQUEST,

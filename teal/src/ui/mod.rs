@@ -1,6 +1,7 @@
 //! The window. It only draws; downloading happens in the engine.
 
 pub mod add;
+pub mod blocked;
 mod files;
 pub mod icon;
 pub mod parts;
@@ -16,12 +17,14 @@ pub mod window;
 
 use crate::{
     activity::activity,
+    blocks::Blocks,
     engine::{Command, Engine, Event, Health, Snapshot, Status, Torrent, Usage},
     history::{POINTS, Period},
     settings::{Settings, Sharing, save, take_quit, take_request},
     storage::Ratio,
 };
 use add::{Action, AddDialog, Draft};
+use blocked::BanDialog;
 use eframe::egui::{
     self, Align, Align2, Button, CentralPanel, Color32, Context, DragValue, FontId, Frame, Id, Key,
     Label, Layout, Margin, Modal, Panel, Rect, RichText, Role, ScrollArea, Sense, Shape, Stroke,
@@ -101,10 +104,13 @@ pub enum Dialog {
         delete_files: bool,
     },
     Settings(Box<SettingsDialog>),
+    Ban(Box<BanDialog>),
 }
 
 pub struct App {
     engine: Option<Engine>,
+    pub blocks: Arc<Blocks>,
+    blocks_seen: u64,
     settings_file: PathBuf,
     settings: Settings,
     pub snapshot: Snapshot,
@@ -141,6 +147,11 @@ pub struct App {
 impl App {
     pub fn new(engine: Option<Engine>, settings_file: PathBuf, settings: Settings) -> Self {
         Self {
+            blocks: engine
+                .as_ref()
+                .map(|e| e.blocks.clone())
+                .unwrap_or_default(),
+            blocks_seen: 0,
             engine,
             settings_file,
             settings,
@@ -193,7 +204,7 @@ impl App {
     }
 
     pub fn open_settings(&mut self, page: Page) {
-        let mut dialog = SettingsDialog::new(&self.settings);
+        let mut dialog = SettingsDialog::new(&self.settings, self.blocks.clone());
         dialog.page = page;
         self.dialog = Some(Dialog::Settings(Box::new(dialog)));
     }
@@ -353,6 +364,14 @@ impl App {
                 });
             tray.set_text(text);
         }
+        // A repaired block list lets Teal go online again.
+        let version = self.blocks.version();
+        if self.blocks_seen != version {
+            self.blocks_seen = version;
+            if matches!(self.snapshot.health, Health::Failed(_)) {
+                self.send(Command::Apply(self.settings.clone()));
+            }
+        }
         let watch = (self.tab == Tab::Peers && !self.hidden)
             .then(|| self.selected.clone())
             .flatten();
@@ -482,10 +501,10 @@ impl App {
             ui.add_space(8.0);
             let s = &self.settings;
             for line in [
-                if s.blocklist.is_some() {
-                    "Blocklist on"
-                } else {
-                    "No blocklist"
+                match self.blocks.count() {
+                    (0, 0) => "Nobody blocked",
+                    (_, 0) => "Bans on",
+                    _ => "Block list on",
                 },
                 if s.open_port {
                     "Router port open"
@@ -826,12 +845,19 @@ impl App {
                 return;
             }
             Tab::Peers => {
-                if peers::show(ui, t, &self.snapshot, &mut self.peer_sort) {
-                    self.settings.ip_details = true;
-                    if let Err(e) = save(&self.settings_file, &self.settings) {
-                        self.notice = Some(format!("{e:#}"));
+                match peers::show(ui, t, &self.snapshot, &mut self.peer_sort) {
+                    Some(peers::Action::Details) => {
+                        self.settings.ip_details = true;
+                        if let Err(e) = save(&self.settings_file, &self.settings) {
+                            self.notice = Some(format!("{e:#}"));
+                        }
+                        self.send(Command::Apply(self.settings.clone()));
                     }
-                    self.send(Command::Apply(self.settings.clone()));
+                    Some(peers::Action::Ban(peer)) => {
+                        let ban = BanDialog::new(&peer, &t.name);
+                        self.dialog = Some(Dialog::Ban(Box::new(ban)));
+                    }
+                    None => {}
                 }
                 return;
             }
@@ -956,6 +982,7 @@ impl App {
                     }
                 });
             }
+            Dialog::Ban(ban) => keep = ban.show(ui, &self.blocks),
             Dialog::Settings(dialog) => match dialog.show(ui, &self.settings_file) {
                 settings::Outcome::Open => {}
                 settings::Outcome::Close => keep = false,

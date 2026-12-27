@@ -2,6 +2,7 @@
 //! commands and reads a snapshot of the torrents.
 
 use crate::{
+    blocks::Blocks,
     geo::{Details, Geo, GeoState},
     history::{self, History},
     safety::{self, Review},
@@ -275,6 +276,7 @@ impl Link {
 pub struct Engine {
     pub link: Link,
     pub events: mpsc::Receiver<Event>,
+    pub blocks: Arc<Blocks>,
     snapshot: Arc<Mutex<Snapshot>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -286,6 +288,8 @@ impl Engine {
         settings: Settings,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
+        let blocks = Arc::new(Blocks::open(&data_dir));
+        let used = blocks.clone();
         let (commands, rx) = unbounded_channel();
         let (events_tx, events) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
@@ -302,12 +306,13 @@ impl Engine {
         let thread = std::thread::Builder::new()
             .name("teal-engine-main".into())
             .spawn(move || {
-                runtime.block_on(run(data_dir, settings, rx, out));
+                runtime.block_on(run(data_dir, settings, used, rx, out));
                 runtime.shutdown_timeout(Duration::from_secs(3));
             })?;
         Ok(Self {
             link: Link(commands),
             events,
+            blocks,
             snapshot,
             thread: Some(thread),
         })
@@ -373,7 +378,11 @@ async fn open_session(
     data_dir: &Path,
     s: &Settings,
     layouts: Arc<Layouts>,
+    blocks: Arc<Blocks>,
 ) -> Result<Arc<Session>> {
+    if let Some(problem) = blocks.problem() {
+        bail!("{problem}");
+    }
     std::fs::create_dir_all(&s.download_dir)
         .with_context(|| format!("Could not create {}", s.download_dir.display()))?;
     let blocklist_url = match &s.blocklist {
@@ -416,6 +425,7 @@ async fn open_session(
             peer_id: Some(librqbit::generate_azereus_style(*b"rQ", (0, 0, 0, 0))),
             ratelimits: limits(s),
             blocklist_url,
+            blocked: Some(Arc::new(move |ip| blocks.has(ip))),
             disable_upload: s.sharing == Sharing::Never,
             default_storage_factory: Some(SafeStorageFactory(layouts).boxed()),
             ..Default::default()
@@ -482,6 +492,7 @@ impl Totals {
 async fn run(
     data_dir: PathBuf,
     mut settings: Settings,
+    blocks: Arc<Blocks>,
     mut commands: UnboundedReceiver<Command>,
     out: Output,
 ) {
@@ -518,7 +529,8 @@ async fn run(
     loop {
         out.health(Health::Starting);
         totals.new_session();
-        let session = match open_session(&data_dir, &settings, layouts.clone()).await {
+        let session = open_session(&data_dir, &settings, layouts.clone(), blocks.clone());
+        let session = match session.await {
             Ok(session) => session,
             Err(e) => {
                 out.health(Health::Failed(explain(e)));
@@ -561,9 +573,14 @@ async fn run(
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ticks = 0u32;
+        let mut blocked = blocks.version();
         let restart = loop {
             tokio::select! {
                 _ = tick.tick() => {
+                    if blocked != blocks.version() {
+                        blocked = blocks.version();
+                        worker.torrents().iter().for_each(|t| t.disconnect_blocked());
+                    }
                     worker.refresh(&mut totals, &geo, true).await;
                     ticks += 1;
                     if ticks % 30 == 0 {

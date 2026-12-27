@@ -634,7 +634,7 @@ impl TorrentStateLive {
                 continue;
             }
 
-            if session.blocklist.has(addr.ip()) {
+            if session.is_blocked(addr.ip()) {
                 session
                     .stats
                     .counters
@@ -898,6 +898,23 @@ impl TorrentStateLive {
             }
         }
         Ok(())
+    }
+
+    /// Teal: closes connections to addresses that were blocked after they opened.
+    pub(crate) fn disconnect_blocked(&self) {
+        let Some(session) = self.shared.session.upgrade() else {
+            return;
+        };
+        for mut pe in self.peers.states.iter_mut() {
+            if session.is_blocked(pe.key().ip())
+                && matches!(pe.value().get_state(), PeerState::Live(_))
+            {
+                let prev = pe.value_mut().set_not_needed(&self.peers);
+                if let Some(live) = prev.take_live_no_counters() {
+                    let _ = live.tx.send(WriterRequest::Disconnect(Ok(())));
+                }
+            }
+        }
     }
 
     fn disconnect_all_peers_that_have_full_torrent(&self) {
