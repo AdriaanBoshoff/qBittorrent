@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod activity;
+pub mod autostart;
 pub mod engine;
 pub mod geo;
 pub mod history;

@@ -158,6 +158,8 @@ mod tests {
             uploaded: 0,
             peers: 0,
             seeders: 0,
+            ratio_rule: Default::default(),
+            ratio_limit: None,
             found: 0,
             connecting: 0,
             trackers: Vec::new(),

@@ -3,7 +3,8 @@
 
 use eframe::{
     egui::{self, ViewportCommand},
-    wgpu::TextureFormat,
+    egui_wgpu::{RenderState, Renderer, ScreenDescriptor},
+    wgpu::{self, TextureFormat},
 };
 use std::{
     path::PathBuf,
@@ -17,7 +18,7 @@ use teal::{
     safety::{Review, ReviewFile, risk},
     settings::Settings,
     ui::{
-        App, Dialog, Tab,
+        App, Dialog, Page, Tab,
         add::{AddDialog, Draft},
         player::{Playback, Volume},
         theme,
@@ -72,6 +73,8 @@ fn torrent(
         uploaded: (size as f64 * ratio) as u64,
         peers: 48,
         seeders: 31,
+        ratio_rule: Default::default(),
+        ratio_limit: None,
         found: 212,
         connecting: 3,
         trackers: trackers(),
@@ -377,11 +380,9 @@ struct Preview {
     player: Option<Playback>,
     format: Option<TextureFormat>,
     out: PathBuf,
-    scene: usize,
-    frame: u32,
 }
 
-const SCENES: [&str; 16] = [
+const SCENES: [&str; 19] = [
     "player",
     "player_waiting",
     "player_music",
@@ -390,7 +391,10 @@ const SCENES: [&str; 16] = [
     "peers",
     "peers_no_details",
     "trackers",
-    "settings_end",
+    "settings_speed",
+    "settings_sharing",
+    "settings_privacy",
+    "settings_blocked",
     "add",
     "choose",
     "rename",
@@ -401,21 +405,21 @@ const SCENES: [&str; 16] = [
 ];
 
 impl Preview {
-    fn set_scene(&mut self) {
+    fn set_scene(&mut self, scene: &str) {
         let app = &mut self.app;
         app.snapshot = sample();
         app.selected = Some(app.snapshot.torrents[0].id.clone());
-        app.tab = match SCENES[self.scene] {
+        app.tab = match scene {
             "files" => Tab::Files,
             s if s.starts_with("peers") => Tab::Peers,
             "trackers" => Tab::Trackers,
             _ => Tab::Overview,
         };
         app.dialog = None;
-        self.player = SCENES[self.scene]
+        self.player = scene
             .starts_with("player")
-            .then(|| player(&app.snapshot.torrents[1], SCENES[self.scene], self.format));
-        match SCENES[self.scene] {
+            .then(|| player(&app.snapshot.torrents[1], scene, self.format));
+        match scene {
             "add" => app.dialog = Some(Dialog::Add(AddDialog::ask())),
             "choose" => app.dialog = Some(Dialog::Add(AddDialog::Choose(Box::new(draft())))),
             "rename" => {
@@ -427,7 +431,13 @@ impl Preview {
                 app.snapshot.geo = GeoState::Off;
                 app.snapshot.peers.iter_mut().for_each(|p| p.details = None);
             }
-            "settings" | "settings_end" => app.open_settings(),
+            s if s.starts_with("settings") => app.open_settings(match s {
+                "settings_speed" => Page::Speed,
+                "settings_sharing" => Page::Sharing,
+                "settings_privacy" => Page::Privacy,
+                "settings_blocked" => Page::Blocked,
+                _ => Page::General,
+            }),
             "remove" => {
                 let t = &app.snapshot.torrents[0];
                 app.dialog = Some(Dialog::Remove {
@@ -443,67 +453,115 @@ impl Preview {
     }
 }
 
-impl eframe::App for Preview {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
-        if SCENES.get(self.scene) == Some(&"settings_end") && self.frame > 2 {
-            input
-                .events
-                .push(egui::Event::PointerMoved(egui::pos2(640.0, 400.0)));
-            input.events.push(egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                source: egui::MouseWheelSource::Wheel,
-                delta: egui::vec2(0.0, -200.0),
-                phase: egui::TouchPhase::Move,
-                modifiers: Default::default(),
-            });
-        }
-    }
+const SIZE: [u32; 2] = [1280, 800];
+const FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
+/// Draws one picture into memory, because the screen may be small or off.
+fn draw(state: &RenderState, mut run: impl FnMut(&mut egui::Ui)) -> Vec<u8> {
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let (device, queue) = (&state.device, &state.queue);
+    let mut renderer = Renderer::new(device, FORMAT, Default::default());
+    let size = egui::vec2(SIZE[0] as f32, SIZE[1] as f32);
+    let mut shapes = Vec::new();
+    // Panels and dialogs need a few rounds to find their size.
+    for i in 0..20 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            time: Some(i as f64 * 0.1),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, &mut run);
+        for (id, deltas) in &out.textures_delta.set {
+            for delta in deltas {
+                renderer.update_texture(device, queue, *id, delta);
+            }
+        }
+        out.textures_delta.clear();
+        shapes = std::mem::take(&mut out.shapes);
+    }
+    let jobs = ctx.tessellate(shapes, 1.0);
+    let screen = ScreenDescriptor {
+        size_in_pixels: SIZE,
+        pixels_per_point: 1.0,
+    };
+    let extent = wgpu::Extent3d {
+        width: SIZE[0],
+        height: SIZE[1],
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let bytes = SIZE[0] as u64 * SIZE[1] as u64 * 4;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: bytes,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let more = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
+    let view = texture.create_view(&Default::default());
+    let mut pass = encoder
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            ..Default::default()
+        })
+        .forget_lifetime();
+    renderer.render(&mut pass, &jobs, &screen);
+    drop(pass);
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(SIZE[0] * 4),
+                rows_per_image: None,
+            },
+        },
+        extent,
+    );
+    queue.submit(more.into_iter().chain([encoder.finish()]));
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    buffer.slice(..).get_mapped_range().unwrap().to_vec()
+}
+
+impl eframe::App for Preview {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.format = frame.wgpu_render_state().map(|s| s.target_format);
+        self.format = Some(FORMAT);
+        let state = frame.wgpu_render_state().unwrap().clone();
         // A second argument draws only the scenes that start with it.
         let only = std::env::args().nth(2).unwrap_or_default();
-        while self.frame == 0 && !SCENES[self.scene].starts_with(&only) {
-            self.scene += 1;
-            if self.scene == SCENES.len() {
-                self.scene = 0;
-                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                return;
-            }
+        for scene in SCENES.into_iter().filter(|s| s.starts_with(&only)) {
+            self.set_scene(scene);
+            let pixels = draw(&state, |ui| match &mut self.player {
+                Some(player) => player.show(ui),
+                None => self.app.ui(ui, frame),
+            });
+            let file = self.out.join(format!("{scene}.png"));
+            image::save_buffer(file, &pixels, SIZE[0], SIZE[1], image::ColorType::Rgba8).unwrap();
         }
-        if self.frame == 0 {
-            // Forgets the sizes of the panels.
-            ui.ctx().data_mut(|d| d.clear());
-            self.set_scene();
-        }
-        match &mut self.player {
-            Some(player) => player.show(ui),
-            None => self.app.ui(ui, frame),
-        }
-        self.frame += 1;
-        let ctx = ui.ctx();
-        // The last picture needs some time to be saved.
-        let next = SCENES.get(self.scene + 1);
-        let last =
-            next.is_none_or(|s| !s.starts_with(&std::env::args().nth(2).unwrap_or_default()));
-        if self.frame == 20 {
-            let file = self.out.join(format!("{}.png", SCENES[self.scene]));
-            ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::ScreenshotCallback::new(
-                move |image| {
-                    let bytes: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_array()).collect();
-                    let (w, h) = (image.resolution()[0] as u32, image.resolution()[1] as u32);
-                    image::save_buffer(file, &bytes, w, h, image::ColorType::Rgba8).unwrap();
-                },
-            )));
-        }
-        if self.frame == if last { 120 } else { 30 } {
-            (self.scene, self.frame) = (self.scene + 1, 0);
-            if self.scene == SCENES.len() {
-                self.scene = 0;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
-        }
-        ctx.request_repaint();
+        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
     }
 }
 
@@ -517,7 +575,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Teal preview")
-            .with_inner_size([1280.0, 800.0]),
+            .with_inner_size([320.0, 200.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -534,8 +592,6 @@ fn main() -> eframe::Result {
                 player: None,
                 format: None,
                 out,
-                scene: 0,
-                frame: 0,
             }))
         }),
     )

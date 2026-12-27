@@ -21,8 +21,17 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// How one torrent is laid out on disk.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// When sharing a finished torrent ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Ratio {
+    #[default]
+    AsInSettings,
+    NoLimit,
+    At(f32),
+}
+
+/// How one torrent is laid out on disk, and what the user chose for it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Layout {
     pub title: String,
     pub root: PathBuf,
@@ -32,6 +41,8 @@ pub struct Layout {
     /// Set while files move after a changed choice. `wanted` then holds the old and new files.
     #[serde(default)]
     pub moving: bool,
+    #[serde(default)]
+    pub ratio: Ratio,
 }
 
 impl Layout {
@@ -94,6 +105,15 @@ impl Layouts {
                 Err(e)
             }
         }
+    }
+
+    /// Changes a choice that has nothing to do with the files.
+    pub fn change(&self, info_hash: &str, f: impl FnOnce(&mut Layout)) -> Result<()> {
+        let mut map = self.map.lock().unwrap();
+        f(map
+            .get_mut(info_hash)
+            .context("This torrent is no longer in the list.")?);
+        settings::save(&self.file, &*map)
     }
 
     pub fn set(&self, info_hash: &str, layout: Option<Layout>) -> Result<()> {
@@ -354,6 +374,7 @@ mod tests {
                 .into(),
             wanted: wanted.into(),
             moving: false,
+            ..Default::default()
         }
     }
 

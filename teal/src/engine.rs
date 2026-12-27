@@ -6,7 +6,7 @@ use crate::{
     history::{self, History},
     safety::{self, Review},
     settings::{self, Settings, Sharing},
-    storage::{Layout, Layouts, SafeStorageFactory},
+    storage::{Layout, Layouts, Ratio, SafeStorageFactory},
     stream,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -66,6 +66,7 @@ pub enum Command {
         file: usize,
         requests: stream::Requests,
     },
+    SetRatio(String, Ratio),
     /// Asks the trackers of a torrent for peers again.
     Reannounce(String),
     /// Checks all files of a torrent again.
@@ -112,6 +113,9 @@ pub struct Torrent {
     pub down: u64,
     pub up: u64,
     pub uploaded: u64,
+    pub ratio_rule: Ratio,
+    /// Sharing ends at this ratio.
+    pub ratio_limit: Option<f32>,
     pub peers: usize,
     /// How many of the peers have the whole torrent.
     pub seeders: usize,
@@ -583,6 +587,8 @@ async fn run(
                             } else {
                                 new.sharing
                             },
+                            stop_at_ratio: new.stop_at_ratio,
+                            ratio: new.ratio,
                             ip_details: new.ip_details,
                             close_to_tray: new.close_to_tray,
                             ..settings.clone()
@@ -707,9 +713,13 @@ impl Worker {
                 Err(e) => Err(e),
             },
             Command::Resume(id) => match self.find(&id) {
-                Ok(t) => self.session.unpause(&t).await,
+                Ok(t) => match self.why_not_share(&t, totals) {
+                    None => self.session.unpause(&t).await,
+                    Some(why) => Err(why),
+                },
                 Err(e) => Err(e),
             },
+            Command::SetRatio(id, ratio) => self.layouts.change(&id, |l| l.ratio = ratio),
             Command::Reannounce(id) => self.find(&id).map(|t| t.shared().board.ask_again()),
             Command::Recheck(id) => self.find(&id).and_then(|t| self.session.recheck(&t)),
             Command::Select { id, files, on } => self.select(&id, &files, on).await,
@@ -720,6 +730,37 @@ impl Worker {
         if let Err(e) = result {
             self.out.event(Event::Problem(explain(e)));
         }
+    }
+
+    fn ratio_limit(&self, rule: Ratio) -> Option<f32> {
+        match rule {
+            Ratio::AsInSettings => self.settings.stop_at_ratio.then_some(self.settings.ratio),
+            Ratio::NoLimit => None,
+            Ratio::At(limit) => Some(limit),
+        }
+    }
+
+    /// A finished torrent would stop again at once, so say why.
+    fn why_not_share(&self, t: &ManagedTorrent, totals: &Totals) -> Option<anyhow::Error> {
+        let stats = t.stats();
+        if !stats.finished || !matches!(stats.state, TorrentStatsState::Paused) {
+            return None;
+        }
+        if self.settings.sharing != Sharing::Always {
+            return Some(anyhow::anyhow!(
+                "This torrent is complete, and your settings end sharing then. \
+                 Change that under Settings, Sharing."
+            ));
+        }
+        let id = t.info_hash().as_string();
+        let limit = self.ratio_limit(self.layouts.get(&id)?.ratio)?;
+        let uploaded = totals.total.get(&id).copied().unwrap_or(0);
+        reached(uploaded, stats.total_bytes, limit).then(|| {
+            anyhow::anyhow!(
+                "This torrent has reached its share ratio of {limit:.1}. \
+                 Right-click it and choose another sharing limit to go on."
+            )
+        })
     }
 
     fn not_added_yet(&self, review: Review) -> Result<Review> {
@@ -915,12 +956,7 @@ impl Worker {
                 TorrentStatsState::Paused => Status::Paused,
                 TorrentStatsState::Error => Status::Error,
             };
-            if status == Status::Seeding && self.settings.sharing != Sharing::Always {
-                match self.session.pause(&t).await {
-                    Ok(()) => status = Status::Finished,
-                    Err(e) => self.out.event(Event::Problem(explain(e))),
-                }
-            }
+
             let uploaded = match &stats.live {
                 Some(_) => totals.update(&id, stats.uploaded_bytes),
                 None => {
@@ -928,10 +964,19 @@ impl Worker {
                     totals.total.get(&id).copied().unwrap_or(0)
                 }
             };
+            let layout = self.layouts.get(&id);
+            let ratio_rule = layout.as_ref().map(|l| l.ratio).unwrap_or_default();
+            let ratio_limit = self.ratio_limit(ratio_rule);
+            let enough = ratio_limit.is_some_and(|l| reached(uploaded, stats.total_bytes, l));
+            if status == Status::Seeding && (enough || self.settings.sharing != Sharing::Always) {
+                match self.session.pause(&t).await {
+                    Ok(()) => status = Status::Finished,
+                    Err(e) => self.out.event(Event::Problem(explain(e))),
+                }
+            }
             if self.watched.as_ref() == Some(&id) {
                 peers_now = self.peers(&t, geo);
             }
-            let layout = self.layouts.get(&id);
             let files = match self.files.get(&id) {
                 Some(files) => files.clone(),
                 None => {
@@ -968,6 +1013,8 @@ impl Worker {
                     down,
                     up,
                     uploaded,
+                    ratio_rule,
+                    ratio_limit,
                     peers,
                     seeders,
                     found,
@@ -1051,6 +1098,10 @@ impl Worker {
     }
 }
 
+fn reached(uploaded: u64, size: u64, limit: f32) -> bool {
+    uploaded as f64 >= size as f64 * limit as f64
+}
+
 fn file_rows(t: &ManagedTorrent, layout: Option<&Layout>) -> Vec<FileRow> {
     t.with_metadata(|m| {
         m.file_infos
@@ -1124,6 +1175,6 @@ pub fn plan(
         root: folder.map_or_else(|| download_dir.to_owned(), |f| download_dir.join(f)),
         paths,
         wanted,
-        moving: false,
+        ..Default::default()
     })
 }

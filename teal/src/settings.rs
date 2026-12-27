@@ -31,6 +31,9 @@ pub struct Settings {
     pub port: u16,
     pub blocklist: Option<PathBuf>,
     pub sharing: Sharing,
+    /// Ends the sharing of a finished torrent at `ratio`.
+    pub stop_at_ratio: bool,
+    pub ratio: f32,
     /// Shows the country, provider and network type of peers.
     pub ip_details: bool,
     /// Closing the window keeps Teal running in the tray.
@@ -54,6 +57,8 @@ impl Default for Settings {
             port: 0,
             blocklist: None,
             sharing: Sharing::Always,
+            stop_at_ratio: false,
+            ratio: 2.0,
             ip_details: false,
             close_to_tray: true,
             first_peers: Vec::new(),

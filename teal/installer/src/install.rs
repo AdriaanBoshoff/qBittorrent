@@ -309,6 +309,7 @@ pub fn remove(
         shell::remove_entry(&places.key);
     }
     if !places.test {
+        teal::autostart::Autostart::default().forget(folder);
         shell::forget_sandbox();
     }
     if with_settings {

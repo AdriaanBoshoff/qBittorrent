@@ -6,6 +6,7 @@ pub mod icon;
 pub mod parts;
 pub mod peers;
 pub mod player;
+pub mod settings;
 pub mod theme;
 mod trackers;
 pub mod tray;
@@ -17,7 +18,8 @@ use crate::{
     activity::activity,
     engine::{Command, Engine, Event, Health, Snapshot, Status, Torrent, Usage},
     history::{POINTS, Period},
-    settings::{self, Settings, Sharing},
+    settings::{Settings, Sharing, save, take_quit, take_request},
+    storage::Ratio,
 };
 use add::{Action, AddDialog, Draft};
 use eframe::egui::{
@@ -27,6 +29,7 @@ use eframe::egui::{
 };
 use parts::*;
 use player::{Playback, Volume};
+pub use settings::{Page, SettingsDialog};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -97,11 +100,7 @@ pub enum Dialog {
         name: String,
         delete_files: bool,
     },
-    Settings {
-        draft: Settings,
-        download_dir: String,
-        error: Option<String>,
-    },
+    Settings(Box<SettingsDialog>),
 }
 
 pub struct App {
@@ -131,6 +130,8 @@ pub struct App {
     notice: Option<String>,
     pub tray: Option<Tray>,
     hidden: bool,
+    /// The window is outside the screen since a hidden start.
+    outside: bool,
     /// Set until the window has been drawn.
     pub drawing: Option<window::Drawing>,
     drawn: u32,
@@ -162,6 +163,7 @@ impl App {
             notice: None,
             tray: None,
             hidden: false,
+            outside: false,
             quitting: false,
             drawing: None,
             drawn: 0,
@@ -190,12 +192,19 @@ impl App {
         }
     }
 
-    pub fn open_settings(&mut self) {
-        self.dialog = Some(Dialog::Settings {
-            draft: self.settings.clone(),
-            download_dir: self.settings.download_dir.display().to_string(),
-            error: None,
-        });
+    pub fn open_settings(&mut self, page: Page) {
+        let mut dialog = SettingsDialog::new(&self.settings);
+        dialog.page = page;
+        self.dialog = Some(Dialog::Settings(Box::new(dialog)));
+    }
+
+    /// Teal starts in the tray, together with Windows.
+    pub fn start_hidden(&mut self) {
+        self.hidden = true;
+        self.outside = true;
+        if let Some(mut drawing) = self.drawing.take() {
+            drawing.works();
+        }
     }
 
     fn choose_file(&mut self) {
@@ -285,9 +294,15 @@ impl App {
         }
     }
 
-    fn show_window(&mut self, ctx: &Context) {
+    pub fn show_window(&mut self, ctx: &Context) {
         self.hidden = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        if std::mem::take(&mut self.outside) {
+            ctx.send_viewport_cmd(
+                ViewportCommand::center_on_screen(ctx)
+                    .unwrap_or(ViewportCommand::OuterPosition(pos2(80.0, 60.0))),
+            );
+        }
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
@@ -310,10 +325,10 @@ impl App {
                 TrayAction::Quit => self.quit(ctx),
             }
         }
-        if settings::take_quit(&self.settings_file) {
+        if take_quit(&self.settings_file) {
             self.quit(ctx);
         }
-        if let Some(what) = settings::take_request(&self.settings_file) {
+        if let Some(what) = take_request(&self.settings_file) {
             self.show_window(ctx);
             if !what.is_empty() && self.dialog.is_none() {
                 self.open(&what);
@@ -461,7 +476,7 @@ impl App {
             ui.scope(|ui| {
                 ui.set_width(ui.available_width());
                 if secondary(ui, "Settings", true).clicked() {
-                    self.open_settings();
+                    self.open_settings(Page::General);
                 }
             });
             ui.add_space(8.0);
@@ -613,6 +628,7 @@ impl App {
                             self.open_folder(&t.folder);
                             ui.close();
                         }
+                        ui.menu_button("Sharing limit", |ui| self.ratio_menu(ui, t));
                         ui.separator();
                         let on = matches!(t.status, Status::Downloading | Status::Seeding)
                             && !t.trackers.is_empty();
@@ -684,6 +700,43 @@ impl App {
         );
     }
 
+    fn ratio_menu(&self, ui: &mut Ui, t: &Torrent) {
+        let global = if self.settings.sharing != Sharing::Always {
+            "As in the settings: only while downloading".into()
+        } else if self.settings.stop_at_ratio {
+            format!("As in the settings: ratio {:.1}", self.settings.ratio)
+        } else {
+            "As in the settings: no limit".into()
+        };
+        let own = match t.ratio_rule {
+            Ratio::At(limit) => limit,
+            _ => 1.0,
+        };
+        for (rule, name) in [
+            (Ratio::AsInSettings, global),
+            (Ratio::NoLimit, "No limit".into()),
+            (Ratio::At(own), "Stop at a ratio of".into()),
+        ] {
+            ui.horizontal(|ui| {
+                if radio(ui, t.ratio_rule == rule, &name).clicked() {
+                    self.send(Command::SetRatio(t.id.clone(), rule));
+                }
+                if let Ratio::At(mut limit) = rule
+                    && ui
+                        .add(
+                            DragValue::new(&mut limit)
+                                .range(0.1..=100.0)
+                                .speed(0.05)
+                                .fixed_decimals(1),
+                        )
+                        .changed()
+                {
+                    self.send(Command::SetRatio(t.id.clone(), Ratio::At(limit)));
+                }
+            });
+        }
+    }
+
     fn arrow_keys(&mut self, ui: &Ui, list: &[Torrent]) {
         if self.dialog.is_some() || ui.ctx().memory(|m| m.focused().is_some()) {
             return;
@@ -717,7 +770,7 @@ impl App {
                 ui.label(RichText::new("Teal is offline").font(semibold(18.0)));
                 ui.colored_label(DANGER, why);
                 if secondary(ui, "Open settings", true).clicked() {
-                    self.open_settings();
+                    self.open_settings(Page::General);
                 }
             }
             Health::Running if self.snapshot.torrents.is_empty() => {
@@ -775,7 +828,7 @@ impl App {
             Tab::Peers => {
                 if peers::show(ui, t, &self.snapshot, &mut self.peer_sort) {
                     self.settings.ip_details = true;
-                    if let Err(e) = settings::save(&self.settings_file, &self.settings) {
+                    if let Err(e) = save(&self.settings_file, &self.settings) {
                         self.notice = Some(format!("{e:#}"));
                     }
                     self.send(Command::Apply(self.settings.clone()));
@@ -837,7 +890,11 @@ impl App {
         let modal = Modal::new(Id::unique("dialog"))
             .backdrop_color(Color32::from_black_alpha(140))
             .frame(Frame::new().fill(PANEL).corner_radius(14).inner_margin(24));
-        let editing = matches!(&dialog, Dialog::Add(add) if add.keeps_open());
+        let editing = match &dialog {
+            Dialog::Add(add) => add.keeps_open(),
+            Dialog::Settings(s) => s.changed(),
+            _ => false,
+        };
         let mut keep = true;
         let response = modal.show(ctx, |ui| match &mut dialog {
             Dialog::Add(add) => match add.show(ui) {
@@ -899,13 +956,15 @@ impl App {
                     }
                 });
             }
-            Dialog::Settings {
-                draft,
-                download_dir,
-                error,
-            } => {
-                keep = self.settings_dialog(ui, draft, download_dir, error);
-            }
+            Dialog::Settings(dialog) => match dialog.show(ui, &self.settings_file) {
+                settings::Outcome::Open => {}
+                settings::Outcome::Close => keep = false,
+                settings::Outcome::Saved(new) => {
+                    self.settings = *new;
+                    self.send(Command::Apply(self.settings.clone()));
+                    keep = false;
+                }
+            },
         });
         if response.should_close() && !editing {
             keep = false;
@@ -915,122 +974,6 @@ impl App {
         } else if self.dialog.is_none() && matches!(dialog, Dialog::Add(_)) {
             self.send(Command::CancelReview);
         }
-    }
-
-    fn settings_dialog(
-        &mut self,
-        ui: &mut Ui,
-        s: &mut Settings,
-        download_dir: &mut String,
-        error: &mut Option<String>,
-    ) -> bool {
-        let mut keep = true;
-        ui.set_width(540.0);
-        ui.heading("Settings");
-        ui.add_space(4.0);
-        let height = ui.ctx().content_rect().height() - 220.0;
-        ScrollArea::vertical().max_height(height).show(ui, |ui| {
-            let title = |ui: &mut Ui, text: &str| {
-                ui.add_space(8.0);
-                ui.label(RichText::new(text).font(semibold(16.0)));
-            };
-            title(ui, "Downloads");
-            ui.horizontal(|ui| {
-                field(ui, download_dir, "D:\\Downloads", ui.available_width() - 97.0);
-                if secondary(ui, "Browse…", true).clicked()
-                    && let Some(folder) = rfd::FileDialog::new().pick_folder()
-                {
-                    *download_dir = folder.display().to_string();
-                }
-            });
-            egui::Grid::new("limits").spacing(vec2(16.0, 8.0)).show(ui, |ui| {
-                for (name, value) in [("Download limit", &mut s.down_limit), ("Upload limit", &mut s.up_limit)] {
-                    ui.label(name);
-                    ui.add(DragValue::new(value).range(0..=4_000_000).speed(10).suffix(" KB/s"));
-                    if *value == 0 {
-                        ui.label(dim("No limit"));
-                    }
-                    ui.end_row();
-                }
-            });
-
-            title(ui, "Sharing");
-            for (sharing, name) in [
-                (Sharing::Always, "Keep sharing after a download finishes"),
-                (Sharing::UntilDone, "Stop sharing when a download finishes"),
-                (Sharing::Never, "Never share"),
-            ] {
-                if radio(ui, s.sharing == sharing, name).clicked() {
-                    s.sharing = sharing;
-                }
-            }
-            if s.sharing == Sharing::Never {
-                ui.label(dim("Nothing is uploaded, even while downloading. Downloads can be slower, and private trackers may not allow it. Others can still see your IP address.").small());
-            }
-
-            title(ui, "Window");
-            checkbox(ui, &mut s.close_to_tray, false, "Keep running in the tray when I close the window");
-
-            title(ui, "Privacy");
-            ui.label(dim("People you share a torrent with can always see your IP address."));
-            checkbox(ui, &mut s.discovery, false, "Search publicly for more peers");
-            ui.label(dim("Off means fewer people can see what you download, but some magnet links won't work.").small());
-            checkbox(ui, &mut s.open_port, false, "Ask my router to open a port");
-            ui.label(dim("Can improve speed. Lets other people start connections to this PC.").small());
-            ui.horizontal(|ui| {
-                ui.label("Port");
-                ui.add(DragValue::new(&mut s.port));
-                if s.port == 0 {
-                    ui.label(dim("A new one each time"));
-                }
-            });
-
-            checkbox(ui, &mut s.ip_details, false, "Show the country, provider and VPN use of peers");
-            ui.label(dim("Downloads about 11 MB from DB-IP and GitHub, and a new copy each month. Addresses are looked up on this PC and never sent anywhere.").small());
-
-            title(ui, "Blocklist");
-            ui.label(dim("Blocks known addresses. If the file goes missing, Teal stays offline."));
-            ui.horizontal(|ui| {
-                if secondary(ui, "Choose file…", true).clicked()
-                    && let Some(file) = rfd::FileDialog::new()
-                        .add_filter("Blocklists", &["p2p", "txt", "gz", "dat"])
-                        .pick_file()
-                {
-                    s.blocklist = Some(file);
-                }
-                if s.blocklist.is_some() && secondary(ui, "Turn off", true).clicked() {
-                    s.blocklist = None;
-                }
-                let name = s.blocklist.as_ref().map(|p| p.display().to_string());
-                ui.add(Label::new(dim(name.unwrap_or_else(|| "None".into()))).truncate());
-            });
-        });
-        if let Some(error) = error {
-            ui.colored_label(DANGER, error.as_str());
-        }
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if primary(ui, "Save", true).clicked() {
-                s.download_dir = PathBuf::from(download_dir.trim());
-                let saved = if s.download_dir.is_absolute() {
-                    settings::save(&self.settings_file, s).map_err(|e| format!("{e:#}"))
-                } else {
-                    Err("Choose a full folder path, such as D:\\Downloads.".into())
-                };
-                match saved {
-                    Ok(()) => {
-                        self.settings = s.clone();
-                        self.send(Command::Apply(s.clone()));
-                        keep = false;
-                    }
-                    Err(e) => *error = Some(e),
-                }
-            }
-            if secondary(ui, "Cancel", true).clicked() {
-                keep = false;
-            }
-        });
-        keep
     }
 }
 
@@ -1133,7 +1076,13 @@ fn overview(ui: &mut Ui, t: &Torrent, now: String) {
     };
     for line in [
         have,
-        format!("{} uploaded, ratio {:.2}", size(t.uploaded), t.ratio()),
+        format!(
+            "{} uploaded, ratio {:.2}{}",
+            size(t.uploaded),
+            t.ratio(),
+            t.ratio_limit
+                .map_or(String::new(), |l| format!(". Sharing ends at {l:.1}"))
+        ),
         format!(
             "Connected to {peers}{}",
             if t.private {
@@ -1233,6 +1182,9 @@ impl eframe::App for App {
         }
         // The first pictures are on the screen by now.
         self.drawn = self.drawn.saturating_add(1);
+        if self.drawn == 2 && self.hidden {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
+        }
         if self.drawn == 5
             && let Some(mut drawing) = self.drawing.take()
         {

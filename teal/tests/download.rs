@@ -13,6 +13,7 @@ use teal::{
     engine::{Command, Engine, Event, Health, NewTorrent, Status, Torrent},
     safety::Review,
     settings::{Settings, Sharing},
+    storage::Ratio,
 };
 
 const PATIENCE: Duration = Duration::from_secs(40);
@@ -708,4 +709,58 @@ fn finished_files_can_be_used_while_teal_shares_them() {
     let engine = start(&data, settings);
     wait_for(&engine, Status::Seeding);
     assert!(files.iter().all(|f| can_start(f)), "after a restart");
+}
+
+#[test]
+fn sharing_ends_at_the_chosen_ratio() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("Pack");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("a.bin"), content(6, 3_000_000)).unwrap();
+    let seeder = seed(&source);
+    let port = std::net::TcpListener::bind("[::]:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port();
+    let settings = Settings {
+        download_dir: temp.path().join("Downloads"),
+        discovery: false,
+        port,
+        first_peers: vec![seeder.address],
+        ..Default::default()
+    };
+    let engine = start(&temp.path().join("data"), settings.clone());
+    engine.send(Command::ReviewMagnet(seeder.magnet.clone()));
+    let review = reviewed(&engine).unwrap();
+    let id = review.info_hash.clone();
+    engine.send(Command::Add(Box::new(NewTorrent {
+        download_dir: settings.download_dir,
+        folder: review.folder.clone(),
+        paths: review.files.iter().map(|f| f.path.clone()).collect(),
+        wanted: vec![0],
+        reuse_files: false,
+        review,
+    })));
+    added(&engine).unwrap();
+    wait_for(&engine, Status::Seeding);
+    engine.send(Command::SetRatio(id.clone(), Ratio::At(0.01)));
+    // Sharing can end before the first part is complete.
+    leech(
+        &temp.path().join("other"),
+        &seeder.torrent,
+        (Ipv4Addr::LOCALHOST, port).into(),
+        Duration::from_secs(4),
+    );
+    let t = wait_for(&engine, Status::Finished);
+    assert!(t.ratio() >= 0.01 && t.ratio_limit == Some(0.01));
+
+    engine.send(Command::Resume(id.clone()));
+    let why = wait("the reason", || match engine.events.try_recv() {
+        Ok(Event::Problem(p)) => Some(p),
+        _ => None,
+    });
+    assert!(why.contains("ratio"), "{why}");
+    engine.send(Command::SetRatio(id.clone(), Ratio::NoLimit));
+    engine.send(Command::Resume(id));
+    wait_for(&engine, Status::Seeding);
 }

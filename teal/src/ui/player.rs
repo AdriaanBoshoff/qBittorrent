@@ -864,6 +864,8 @@ mod tests {
             files: std::sync::Arc::new(files.iter().map(row).collect()),
             file_have: Vec::new(),
             history: Default::default(),
+            ratio_rule: Default::default(),
+            ratio_limit: None,
             found: 0,
             connecting: 0,
             trackers: Vec::new(),

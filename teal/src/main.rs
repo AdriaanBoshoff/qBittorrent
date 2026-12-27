@@ -5,6 +5,7 @@
 use anyhow::{Result, anyhow};
 use eframe::egui;
 use teal::{
+    autostart::HIDDEN,
     engine::Engine,
     settings,
     ui::{App, icon, theme, tray::Tray, window},
@@ -24,8 +25,17 @@ fn full_path(argument: String) -> String {
 fn run() -> Result<()> {
     let data = settings::data_dir()?;
     window::report_crashes("Teal", data.join("crash.log"));
-    let argument = std::env::args().nth(1).map(full_path).unwrap_or_default();
+    let argument = std::env::args().nth(1).unwrap_or_default();
+    let hidden = argument == HIDDEN;
+    let argument = if hidden || argument.is_empty() {
+        String::new()
+    } else {
+        full_path(argument)
+    };
     let Some(_lock) = settings::lock(&data)? else {
+        if hidden {
+            return Ok(());
+        }
         return settings::send_request(&data, &argument);
     };
     let file = data.join("settings.json");
@@ -34,8 +44,15 @@ fn run() -> Result<()> {
     settings::take_quit(&file);
 
     let drawing = window::Drawing::choose(Some(data.join("drawing")));
+    let mut viewport = egui::ViewportBuilder::default();
+    if hidden {
+        // The window library always shows the first picture. Nobody sees it there.
+        viewport = viewport
+            .with_position([-32_000.0, -32_000.0])
+            .with_active(false);
+    }
     let options = drawing.options(
-        egui::ViewportBuilder::default()
+        viewport
             .with_title("Teal")
             .with_icon(icon::data())
             .with_inner_size([1280.0, 800.0])
@@ -52,6 +69,11 @@ fn run() -> Result<()> {
             app.drawing = Some(drawing);
             // Without a tray icon, closing the window simply quits.
             app.tray = Tray::new(&cc.egui_ctx).ok();
+            if hidden && app.tray.is_some() {
+                app.start_hidden();
+            } else if hidden {
+                app.show_window(&cc.egui_ctx);
+            }
             if !argument.is_empty() {
                 app.open(&argument);
             }

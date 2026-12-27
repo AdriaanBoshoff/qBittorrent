@@ -296,10 +296,9 @@ impl TrackerComms {
             }
             loop {
                 let again = self.board.again.notified();
-                let left = self
-                    .board
-                    .next(&url)
-                    .map_or(Duration::ZERO, |n| n.saturating_duration_since(Instant::now()));
+                let left = self.board.next(&url).map_or(Duration::ZERO, |n| {
+                    n.saturating_duration_since(Instant::now())
+                });
                 if left.is_zero() {
                     break;
                 }
