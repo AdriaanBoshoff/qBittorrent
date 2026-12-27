@@ -6,6 +6,8 @@ This is librqbit 9.1.0 from <https://github.com/ikatson/rqbit>, licensed under A
 Changes made for Teal:
 
 * `src/torrent_state/live/peer/stats/snapshot.rs`: `PeerStats` also reports `pieces` and `seeder`.
+* `src/storage`, `src/torrent_state/live/mod.rs`: a finished file is reopened read-only, so that
+  Windows can start it while Teal shares it.
 * Tests, examples, the web interface and the build script were removed.
 
 To update: copy the new version here, apply the first change again, and run `cargo test` in `teal`.

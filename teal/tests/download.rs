@@ -661,3 +661,51 @@ fn a_film_can_be_read_while_it_downloads() {
     assert!(reader.read(0, 10).is_empty());
     engine.stop();
 }
+
+/// Windows starts a program only when nobody has it open for writing. This asks the same.
+fn can_start(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const READ_OR_DELETE: u32 = 1 | 4;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(READ_OR_DELETE)
+        .open(path)
+        .is_ok()
+}
+
+#[test]
+fn finished_files_can_be_used_while_teal_shares_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source/Pack");
+    std::fs::create_dir_all(&source).unwrap();
+    for (i, name) in ["setup.exe", "data.bin"].iter().enumerate() {
+        std::fs::write(source.join(name), content(i as u32, 900_000)).unwrap();
+    }
+    let seeder = seed(&source);
+    let data = temp.path().join("data");
+    let settings = Settings {
+        download_dir: temp.path().join("downloads"),
+        discovery: false,
+        first_peers: vec![seeder.address],
+        ..Default::default()
+    };
+    let engine = start(&data, settings.clone());
+    engine.send(Command::ReviewMagnet(seeder.magnet.clone()));
+    let review = reviewed(&engine).unwrap();
+    engine.send(Command::Add(Box::new(NewTorrent {
+        download_dir: settings.download_dir.clone(),
+        folder: review.folder.clone(),
+        paths: review.files.iter().map(|f| f.path.clone()).collect(),
+        wanted: vec![0, 1],
+        reuse_files: false,
+        review,
+    })));
+    added(&engine).unwrap();
+    let t = wait_for(&engine, Status::Seeding);
+    let files = ["setup.exe", "data.bin"].map(|n| t.folder.join(n));
+    assert!(files.iter().all(|f| can_start(f)), "after the download");
+    drop(engine);
+    let engine = start(&data, settings);
+    wait_for(&engine, Status::Seeding);
+    assert!(files.iter().all(|f| can_start(f)), "after a restart");
+}

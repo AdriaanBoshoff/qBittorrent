@@ -364,6 +364,8 @@ version = "1"
 version = "0.62"
 features = [
     "Win32",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System",
     "Win32_System_IO",
     "Win32_System_Ioctl",

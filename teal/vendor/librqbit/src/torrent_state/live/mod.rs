@@ -864,7 +864,13 @@ impl TorrentStateLive {
             .skip_while(|(_, fi)| !fi.piece_range.contains(&id.get()))
             .take_while(|(_, fi)| fi.piece_range.contains(&id.get()))
         {
-            let _remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
+            let remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
+            if remaining == 0
+                && !file_info.attrs.padding
+                && let Err(e) = self.files.on_file_completed(idx)
+            {
+                debug!(?id, "could not reopen file {idx} read-only: {e:#}");
+            }
         }
 
         self.streams

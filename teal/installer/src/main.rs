@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use eframe::egui::ViewportBuilder;
-use teal::ui::{icon, theme};
+use teal::ui::{icon, theme, window};
 use teal_setup::{
     install::{Places, is_teal},
     payload::Payload,
@@ -11,6 +11,10 @@ use teal_setup::{
 };
 
 fn run() -> Result<()> {
+    window::report_crashes(
+        "Teal setup",
+        std::env::temp_dir().join("teal-setup-crash.log"),
+    );
     let program = std::env::current_exe()?;
     let own = program.parent().context("no folder")?.to_owned();
     let (title, task) = match Payload::open(&program)? {
@@ -33,16 +37,15 @@ fn run() -> Result<()> {
     let removing = matches!(task, Task::Remove { .. });
     // Windows can't delete a folder that a program works in.
     let _ = std::env::set_current_dir(std::env::temp_dir());
-    let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
+    let mut options = window::Drawing::choose(None).options(
+        ViewportBuilder::default()
             .with_title(title)
             .with_icon(icon::data())
             .with_inner_size(SIZE)
             .with_resizable(false)
             .with_maximize_button(false),
-        centered: true,
-        ..Default::default()
-    };
+    );
+    options.centered = true;
     let setup = Setup::new(Places::find()?, task);
     eframe::run_native(
         title,
@@ -62,6 +65,7 @@ fn run() -> Result<()> {
 }
 
 fn main() {
+    window::check_graphics_if_asked();
     if let Err(e) = run() {
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)

@@ -332,6 +332,10 @@ impl TorrentStorage for SafeStorage {
         self.inner.pwrite_all_vectored(id, offset, bufs)
     }
 
+    fn on_file_completed(&self, id: usize) -> Result<()> {
+        self.inner.on_file_completed(id)
+    }
+
     fn ensure_file_length(&self, id: usize, len: u64) -> Result<()> {
         self.inner.ensure_file_length(id, len)
     }

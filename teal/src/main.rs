@@ -7,7 +7,7 @@ use eframe::egui;
 use teal::{
     engine::Engine,
     settings,
-    ui::{App, icon, theme, tray::Tray},
+    ui::{App, icon, theme, tray::Tray, window},
 };
 
 /// Another copy of Teal may run in a different folder, so file names are made complete.
@@ -23,6 +23,7 @@ fn full_path(argument: String) -> String {
 
 fn run() -> Result<()> {
     let data = settings::data_dir()?;
+    window::report_crashes("Teal", data.join("crash.log"));
     let argument = std::env::args().nth(1).map(full_path).unwrap_or_default();
     let Some(_lock) = settings::lock(&data)? else {
         return settings::send_request(&data, &argument);
@@ -32,14 +33,14 @@ fn run() -> Result<()> {
     let _ = settings::take_request(&file);
     settings::take_quit(&file);
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+    let drawing = window::Drawing::choose(Some(data.join("drawing")));
+    let options = drawing.options(
+        egui::ViewportBuilder::default()
             .with_title("Teal")
             .with_icon(icon::data())
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([900.0, 560.0]),
-        ..Default::default()
-    };
+    );
     eframe::run_native(
         "Teal",
         options,
@@ -48,6 +49,7 @@ fn run() -> Result<()> {
             let ctx = cc.egui_ctx.clone();
             let engine = Engine::start(data, settings.clone(), move || ctx.request_repaint())?;
             let mut app = App::new(Some(engine), file, settings);
+            app.drawing = Some(drawing);
             // Without a tray icon, closing the window simply quits.
             app.tray = Tray::new(&cc.egui_ctx).ok();
             if !argument.is_empty() {
@@ -60,6 +62,7 @@ fn run() -> Result<()> {
 }
 
 fn main() {
+    window::check_graphics_if_asked();
     if let Err(e) = run() {
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)

@@ -137,6 +137,37 @@ struct OpenedFileLocked {
     fd: Option<File>,
     #[cfg(windows)]
     tried_marking_sparse: bool,
+    #[cfg(windows)]
+    read_only: bool,
+}
+
+/// Teal: opens the same file with other rights. Works on the open file, not its name,
+/// because the file may have moved.
+#[cfg(windows)]
+fn reopen(f: &File, write: bool) -> std::io::Result<File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows::Win32::{
+        Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE},
+        Storage::FileSystem::{
+            FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            ReOpenFile,
+        },
+    };
+    let access = if write {
+        GENERIC_READ.0 | GENERIC_WRITE.0
+    } else {
+        GENERIC_READ.0
+    };
+    // SAFETY: the handle is open during the call, and the new one gets a single owner.
+    unsafe {
+        let handle = ReOpenFile(
+            HANDLE(f.as_raw_handle()),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+        )?;
+        Ok(File::from_raw_handle(handle.0))
+    }
 }
 
 impl Deref for OpenedFileLocked {
@@ -166,6 +197,8 @@ impl OpenedFile {
                 fd: Some(f),
                 #[cfg(windows)]
                 tried_marking_sparse: false,
+                #[cfg(windows)]
+                read_only: false,
             }),
         }
     }
@@ -196,17 +229,35 @@ impl OpenedFile {
             .ok_or(Error::FsFileIsNone)
     }
 
+    /// Teal: Windows does not start a program while another one has it open for writing.
     #[cfg(windows)]
-    pub fn try_mark_sparse(&self) -> crate::Result<impl Deref<Target = File>> {
+    pub fn make_read_only(&self) -> anyhow::Result<()> {
+        let mut g = self.file.write();
+        if !g.read_only {
+            let f = reopen(g.fd.as_ref().ok_or(Error::FsFileIsNone)?, false)?;
+            g.fd = Some(f);
+            g.read_only = true;
+        }
+        Ok(())
+    }
+
+    /// Teal: also makes a read-only file writable again.
+    #[cfg(windows)]
+    pub fn try_mark_sparse(&self) -> anyhow::Result<impl Deref<Target = File>> {
         {
             let g = self.file.read();
-            if g.tried_marking_sparse {
+            if g.tried_marking_sparse && !g.read_only {
                 return RwLockReadGuard::try_map(g, |f| f.fd.as_ref())
                     .ok()
-                    .ok_or(Error::FsFileIsNone);
+                    .ok_or(Error::FsFileIsNone.into());
             }
         }
         let mut g = self.file.write();
+        if g.read_only {
+            let f = reopen(g.fd.as_ref().ok_or(Error::FsFileIsNone)?, true)?;
+            g.fd = Some(f);
+            g.read_only = false;
+        }
         if !g.tried_marking_sparse {
             g.tried_marking_sparse = true;
             let f = g.fd.as_ref().ok_or(Error::FsFileIsNone)?;

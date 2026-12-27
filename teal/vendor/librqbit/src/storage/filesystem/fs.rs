@@ -91,8 +91,23 @@ impl TorrentStorage for FilesystemStorage {
         Ok(std::fs::remove_file(self.output_folder.join(filename))?)
     }
 
+    fn on_file_completed(&self, file_id: usize) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        self.opened_files
+            .get(file_id)
+            .context("no such file")?
+            .make_read_only()?;
+        Ok(())
+    }
+
     fn ensure_file_length(&self, file_id: usize, len: u64) -> anyhow::Result<()> {
         let f = &self.opened_files.get(file_id).context("no such file")?;
+        // Teal: a finished file from an earlier start needs no writing.
+        #[cfg(windows)]
+        if f.lock_read()?.metadata()?.len() == len {
+            f.make_read_only()?;
+            return Ok(());
+        }
         #[cfg(windows)]
         f.try_mark_sparse()?;
         Ok(f.lock_read()?.set_len(len)?)

@@ -10,6 +10,7 @@ pub mod theme;
 pub mod tray;
 mod tree;
 mod video;
+pub mod window;
 
 use crate::{
     engine::{Command, Engine, Event, HISTORY, Health, Snapshot, Status, Torrent, Usage},
@@ -123,6 +124,9 @@ pub struct App {
     notice: Option<String>,
     pub tray: Option<Tray>,
     hidden: bool,
+    /// Set until the window has been drawn.
+    pub drawing: Option<window::Drawing>,
+    drawn: u32,
     quitting: bool,
 }
 
@@ -150,6 +154,8 @@ impl App {
             tray: None,
             hidden: false,
             quitting: false,
+            drawing: None,
+            drawn: 0,
         }
     }
 
@@ -1161,6 +1167,13 @@ impl eframe::App for App {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::O)) {
                 self.dialog = Some(Dialog::Add(AddDialog::ask()));
             }
+        }
+        // The first pictures are on the screen by now.
+        self.drawn = self.drawn.saturating_add(1);
+        if self.drawn == 5
+            && let Some(mut drawing) = self.drawing.take()
+        {
+            drawing.works();
         }
         self.target_format = frame.wgpu_render_state().map(|s| s.target_format);
         if let Some(playback) = &self.playback {
