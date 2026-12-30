@@ -1,14 +1,17 @@
 //! The settings dialog: categories on the left, the choices of one of them on the right.
 
 use super::{blocked::BlockedPage, folders::folder, parts::*, theme::*, web::WebPage};
-#[cfg(feature = "window")]
-use crate::autostart::Autostart;
 use crate::{
     adapters,
     blocks::Blocks,
     model::{EXAMPLE_FOLDER, full_path},
     settings::{self, Settings, Sharing},
     web::{Host, Status},
+};
+#[cfg(feature = "window")]
+use crate::{
+    autostart::Autostart,
+    links::{self, Links, Taken},
 };
 use eframe::egui::{self, DragValue, Layout, RichText, ScrollArea, Ui, vec2};
 use std::{
@@ -52,6 +55,8 @@ pub struct SettingsDialog {
     use_temp: bool,
     startup: bool,
     startup_before: bool,
+    #[cfg(feature = "window")]
+    links: LinkChoice,
     error: Option<String>,
     blocks: Arc<Blocks>,
     blocked: BlockedPage,
@@ -60,6 +65,71 @@ pub struct SettingsDialog {
     /// Kept up to date by the window.
     pub web_status: Status,
     host: Host,
+}
+
+/// Whether Windows opens magnet links and torrent files with Teal.
+#[cfg(feature = "window")]
+struct LinkChoice {
+    on: bool,
+    before: bool,
+    taken: Taken,
+}
+
+#[cfg(feature = "window")]
+impl LinkChoice {
+    fn find() -> Self {
+        let links = Links::default();
+        let on = links.is_on();
+        Self {
+            on,
+            before: on,
+            taken: links.taken(),
+        }
+    }
+
+    fn apply(&mut self) -> anyhow::Result<()> {
+        let links = Links::default();
+        links.turn(self.on, &std::env::current_exe()?)?;
+        teal_player::refresh_file_types();
+        (self.before, self.taken) = (self.on, links.taken());
+        Ok(())
+    }
+
+    fn show(&mut self, ui: &mut Ui) -> anyhow::Result<()> {
+        let text = "Open magnet links and torrent files with Teal";
+        checkbox(ui, &mut self.on, false, text);
+        // The user may come back from Windows Settings.
+        let back = |e: &egui::Event| matches!(e, egui::Event::WindowFocused(true));
+        if ui.input(|i| i.events.iter().any(back)) {
+            self.taken = Links::default().taken();
+        }
+        let what = match self.taken {
+            Taken {
+                links: true,
+                files: true,
+            } => "magnet links and torrent files",
+            Taken { links: true, .. } => "magnet links",
+            Taken { files: true, .. } => "torrent files",
+            _ => return Ok(()),
+        };
+        if !self.on {
+            return Ok(());
+        }
+        note(
+            ui,
+            &format!("Windows opens {what} with another program now. Only you can change that."),
+        );
+        let clicked = ui.horizontal(|ui| {
+            ui.add_space(26.0);
+            secondary(ui, "Choose Teal in Windows…", true).clicked()
+        });
+        if clicked.inner {
+            // Windows only offers programs that it knows.
+            self.apply()?;
+            links::choose_in_windows()?;
+        }
+        Ok(())
+    }
 }
 
 const SIZE: egui::Vec2 = vec2(760.0, 470.0);
@@ -98,6 +168,8 @@ impl SettingsDialog {
             use_temp: settings.temp_dir.is_some(),
             startup,
             startup_before: startup,
+            #[cfg(feature = "window")]
+            links: LinkChoice::find(),
             error: None,
             blocks,
             blocked: BlockedPage::default(),
@@ -110,6 +182,10 @@ impl SettingsDialog {
 
     /// Something was changed that a click next to the dialog should not throw away.
     pub fn changed(&self) -> bool {
+        #[cfg(feature = "window")]
+        if self.links.on != self.links.before {
+            return true;
+        }
         self.draft != self.before
             || self.startup != self.startup_before
             || Path::new(&self.download_dir) != self.before.download_dir
@@ -220,6 +296,10 @@ impl SettingsDialog {
                 .map_err(|e| format!("{e:#}"))?;
             self.startup_before = self.startup;
         }
+        #[cfg(feature = "window")]
+        if self.links.on != self.links.before {
+            self.links.apply().map_err(|e| format!("{e:#}"))?;
+        }
         settings::save(file, &self.draft).map_err(|e| format!("{e:#}"))
     }
 
@@ -258,6 +338,10 @@ impl SettingsDialog {
                 ui,
                 "Teal then starts in the tray, without a window. Only for your Windows account.",
             );
+        }
+        #[cfg(feature = "window")]
+        if let Err(e) = self.links.show(ui) {
+            self.error = Some(format!("{e:#}"));
         }
     }
 

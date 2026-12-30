@@ -19,6 +19,8 @@ mod folders;
 #[cfg(feature = "engine")]
 pub mod geo;
 pub mod history;
+#[cfg(windows)]
+pub mod links;
 pub mod model;
 #[cfg(feature = "engine")]
 pub mod moving;

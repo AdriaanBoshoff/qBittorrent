@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use teal::settings;
+use teal::{links::Links, settings};
 
 /// Names of the installed files, one on each line.
 const LIST: &str = "installed.txt";
@@ -66,6 +66,21 @@ impl Places {
     /// The copy that is installed now, if its files are still there.
     pub fn installed(&self) -> Option<Entry> {
         shell::read_entry(&self.key).filter(|e| is_teal(&e.folder))
+    }
+
+    /// Where Windows keeps the programs for links and torrent files.
+    fn opens(&self) -> Links {
+        if self.test {
+            Links::at(&format!("{}\\Software", self.key))
+        } else {
+            Links::default()
+        }
+    }
+
+    /// What to suggest. An update keeps the choice, which Teal's settings can change too.
+    pub fn opens_links(&self) -> bool {
+        self.installed()
+            .is_none_or(|e| e.links.is_none() || self.opens().is_on())
     }
 
     fn links(&self) -> (PathBuf, Option<PathBuf>) {
@@ -223,10 +238,18 @@ fn clear(folder: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What the user can choose.
+#[derive(Clone, Copy)]
+pub struct Choices {
+    pub desktop: bool,
+    /// Windows opens magnet links and torrent files with Teal.
+    pub links: bool,
+}
+
 pub fn install(
     places: &Places,
     folder: &Path,
-    desktop: bool,
+    Choices { desktop, links }: Choices,
     payload: Payload,
     progress: &dyn Fn(f32),
 ) -> Result<()> {
@@ -268,8 +291,14 @@ pub fn install(
         folder: folder.to_owned(),
         version,
         desktop,
+        links: Some(links),
     };
     shell::write_entry(&places.key, &entry, size)?;
+    if links {
+        places.opens().turn(true, &program)?;
+    } else {
+        places.opens().forget(folder);
+    }
     shell::refresh_icons();
     Ok(())
 }
@@ -299,6 +328,7 @@ pub fn remove(
         "Could not delete {}. Another program may be using it. Close it and try again.",
         kept.join(", ")
     );
+    places.opens().forget(folder);
     let entry = shell::read_entry(&places.key).filter(|e| e.folder == folder);
     if let Some(entry) = entry {
         let (start, link) = places.links();
@@ -311,6 +341,7 @@ pub fn remove(
     if !places.test {
         teal::autostart::Autostart::default().forget(folder);
         shell::forget_sandbox();
+        shell::refresh_icons();
     }
     if with_settings {
         for name in settings::DATA_FILES {
@@ -363,9 +394,14 @@ mod tests {
             out
         }
 
-        fn install(&self, setup: &Path, desktop: bool) -> Result<()> {
+        /// Uses both choices together.
+        fn install(&self, setup: &Path, extras: bool) -> Result<()> {
             let payload = Payload::open(setup)?.context("no files")?;
-            install(&self.places, &self.places.folder, desktop, payload, &|_| ())
+            let choices = Choices {
+                desktop: extras,
+                links: extras,
+            };
+            install(&self.places, &self.places.folder, choices, payload, &|_| ())
         }
 
         fn read(&self, name: &str) -> Option<String> {
@@ -392,7 +428,9 @@ mod tests {
         let folder = &t.places.folder;
         let (start, link) = t.places.links();
         let link = link.unwrap();
+        assert!(t.places.opens_links());
         t.install(&t.payload("1", &ONE), true).unwrap();
+        assert!(t.places.opens().is_on() && t.places.opens_links());
         assert_eq!(t.read("player\\old\\b.dll").as_deref(), Some("b"));
         assert!(start.is_file() && link.is_file());
         let entry = t.places.installed().unwrap();
@@ -401,8 +439,12 @@ mod tests {
         // An update keeps files it does not know, and drops its own old ones.
         fs::write(folder.join("mine.txt"), "mine").unwrap();
         t.install(&t.payload("2", &TWO), false).unwrap();
+        assert!(!t.places.opens().is_on() && !t.places.opens_links());
         assert_eq!(t.read("Teal.exe").as_deref(), Some("two"));
         assert_eq!(t.read("player\\a.dll").as_deref(), Some("a2"));
+        let program = folder.join("Teal.exe");
+        t.places.opens().turn(true, &program).unwrap();
+        assert!(t.places.opens_links());
         assert!(!folder.join("player\\old").exists() && !folder.join(OLD).exists());
         assert!(!folder.join(NEW).exists() && !link.exists());
         assert_eq!(t.places.installed().unwrap().version, "2");
@@ -416,6 +458,7 @@ mod tests {
         assert_eq!(t.read("mine.txt").as_deref(), Some("mine"));
         assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
         assert!(!start.exists() && t.places.installed().is_none());
+        assert!(!t.places.opens().is_on());
         let left: Vec<_> = fs::read_dir(&t.places.data).unwrap().collect();
         assert!(left.len() == 1 && t.places.data.join("other.txt").exists());
     }

@@ -1,7 +1,7 @@
 //! The setup window, in the look of Teal.
 
 use crate::{
-    install::{self, Places},
+    install::{self, Choices, Places},
     payload::Payload,
 };
 use eframe::egui::{
@@ -53,7 +53,7 @@ pub struct Setup {
     pub task: Task,
     pub page: Page,
     pub folder: String,
-    pub desktop: bool,
+    pub choices: Choices,
     /// Version that is installed already.
     pub before: Option<String>,
     pub running: bool,
@@ -68,7 +68,10 @@ impl Setup {
         let folder = installed.as_ref().map_or(&places.folder, |e| &e.folder);
         Self {
             folder: folder.display().to_string(),
-            desktop: installed.as_ref().is_none_or(|e| e.desktop),
+            choices: Choices {
+                desktop: installed.as_ref().is_none_or(|e| e.desktop),
+                links: places.opens_links(),
+            },
             before: installed.map(|e| e.version),
             running: install::is_running(&places.data),
             places,
@@ -92,7 +95,7 @@ impl Setup {
         self.page = Page::Closing;
         let (sender, news) = mpsc::channel();
         self.news = Some(news);
-        let (places, desktop, ctx) = (self.places.clone(), self.desktop, ctx.clone());
+        let (places, choices, ctx) = (self.places.clone(), self.choices, ctx.clone());
         let remove = match &self.task {
             Task::Install { .. } => None,
             Task::Remove {
@@ -116,7 +119,7 @@ impl Setup {
                     None => {
                         let payload = Payload::open(&std::env::current_exe()?)?;
                         let payload = payload.ok_or_else(|| anyhow::anyhow!(INCOMPLETE))?;
-                        install::install(&places, &folder, desktop, payload, &progress)
+                        install::install(&places, &folder, choices, payload, &progress)
                     }
                 }
             };
@@ -237,7 +240,18 @@ impl Setup {
             }
         }
         ui.add_space(8.0);
-        checkbox(ui, &mut self.desktop, false, "Shortcut on the desktop");
+        checkbox(
+            ui,
+            &mut self.choices.desktop,
+            false,
+            "Shortcut on the desktop",
+        );
+        checkbox(
+            ui,
+            &mut self.choices.links,
+            false,
+            "Open magnet links and torrent files with Teal",
+        );
         self.notes(
             ui,
             "Teal is running. It closes first, and downloads continue when you start it again.",

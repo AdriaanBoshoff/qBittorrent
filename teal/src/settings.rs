@@ -217,11 +217,16 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         .with_context(|| format!("Could not save {}", path.display()))
 }
 
-const REQUEST: &str = "open.json";
+/// Used by version 0.4.2 and older.
+const OLD_REQUEST: &str = "open.json";
+/// A folder with a file for each request, because Windows starts Teal once for every file.
+const REQUESTS: &str = "open";
+/// A request that nobody took is of no use later.
+const OLD: std::time::Duration = std::time::Duration::from_secs(120);
 const QUIT: &str = "quit";
 
 /// Everything Teal keeps in its data folder.
-pub const DATA_FILES: [&str; 15] = [
+pub const DATA_FILES: [&str; 16] = [
     "settings.json",
     "layouts.json",
     "uploaded.json",
@@ -232,7 +237,8 @@ pub const DATA_FILES: [&str; 15] = [
     crate::blocks::FOLDER,
     "history.json",
     "drawing",
-    REQUEST,
+    OLD_REQUEST,
+    REQUESTS,
     QUIT,
     "session",
     "ip-details",
@@ -259,14 +265,35 @@ pub fn take_quit(settings_file: &Path) -> bool {
 
 /// Asks the running copy of Teal to show its window and open `what`, which may be empty.
 pub fn send_request(data_dir: &Path, what: &str) -> Result<()> {
-    save(&data_dir.join(REQUEST), &what)
+    let folder = data_dir.join(REQUESTS);
+    std::fs::create_dir_all(&folder).context("Could not reach the running Teal")?;
+    let now = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = format!("{now:024}-{}.json", std::process::id());
+    save(&folder.join(name), &what)
 }
 
-pub fn take_request(settings_file: &Path) -> Option<String> {
-    let file = settings_file.with_file_name(REQUEST);
-    let bytes = std::fs::read(&file).ok()?;
-    std::fs::remove_file(&file).ok()?;
-    serde_json::from_slice(&bytes).ok()
+/// What other starts of Teal asked for, the oldest first.
+pub fn take_requests(settings_file: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(settings_file.with_file_name(REQUESTS)) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    files.retain(|f| f.extension().is_some_and(|e| e == "json"));
+    files.sort();
+    files
+        .iter()
+        .filter_map(|file| {
+            let age = std::fs::metadata(file).ok()?.modified().ok()?.elapsed();
+            let bytes = std::fs::read(file).ok()?;
+            std::fs::remove_file(file).ok()?;
+            // A time in the future gives an error, and is new enough.
+            let fresh = age.map_or(true, |a| a < OLD);
+            fresh.then(|| serde_json::from_slice(&bytes).ok())?
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -274,13 +301,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn passes_a_request_once() {
+    fn passes_every_request_once() {
         let dir = tempfile::tempdir().unwrap();
         let settings = dir.path().join("settings.json");
-        assert_eq!(take_request(&settings), None);
-        send_request(dir.path(), "magnet:?x").unwrap();
-        assert_eq!(take_request(&settings).as_deref(), Some("magnet:?x"));
-        assert_eq!(take_request(&settings), None);
+        assert!(take_requests(&settings).is_empty());
+        let sent = ["magnet:?x", "", "C:\\b.torrent", "C:\\a.torrent"];
+        for what in sent {
+            send_request(dir.path(), what).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(take_requests(&settings), sent);
+        assert!(take_requests(&settings).is_empty());
+
+        // From an hour ago.
+        send_request(dir.path(), "magnet:?old").unwrap();
+        let file = std::fs::read_dir(dir.path().join(REQUESTS)).unwrap().next();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(file.unwrap().unwrap().path())
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() - 30 * OLD)
+            .unwrap();
+        drop(file);
+        assert!(take_requests(&settings).is_empty());
+        let left = std::fs::read_dir(dir.path().join(REQUESTS)).unwrap();
+        assert_eq!(left.count(), 0);
     }
 
     #[test]

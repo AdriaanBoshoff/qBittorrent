@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     model::{Status, Torrent},
-    settings::{take_quit, take_request},
+    settings::{take_quit, take_requests},
 };
 use eframe::egui::{Context, ViewportCommand, pos2};
 use std::{
@@ -111,11 +111,21 @@ impl App {
         if take_quit(&self.settings_file) {
             self.quit(ctx);
         }
-        if let Some(what) = take_request(&self.settings_file) {
+        let requests = take_requests(&self.settings_file);
+        if !requests.is_empty() {
             self.show_window(ctx);
-            if !what.is_empty() && self.dialog.is_none() {
-                self.open(&what);
+        }
+        for what in requests {
+            if !what.is_empty() && !self.waiting.contains(&what) {
+                self.waiting.push_back(what);
             }
+        }
+        // One at a time. An open dialog is never lost.
+        if self.dialog.is_none()
+            && self.adding.is_none()
+            && let Some(what) = self.waiting.pop_front()
+        {
+            self.open(&what);
         }
         if ctx.input(|i| i.viewport().close_requested())
             && !self.quitting
@@ -175,5 +185,31 @@ impl App {
         if let Some(playback) = &self.playback {
             player::window(ctx, playback);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Settings, send_request};
+
+    #[test]
+    fn opens_one_request_after_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(None, dir.path().join("settings.json"), Settings::default());
+        let ctx = Context::default();
+        for what in ["magnet:?a", "C:\\b.torrent", "magnet:?a", ""] {
+            send_request(dir.path(), what).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        app.window_events(&ctx);
+        assert!(app.dialog.is_some());
+        assert_eq!(app.waiting, ["C:\\b.torrent"]);
+        // Nothing happens while the first one is open.
+        app.window_events(&ctx);
+        assert_eq!(app.waiting.len(), 1);
+        app.dialog = None;
+        app.window_events(&ctx);
+        assert!(app.dialog.is_some() && app.waiting.is_empty());
     }
 }

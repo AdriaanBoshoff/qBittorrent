@@ -49,7 +49,6 @@ fn run() -> Result<()> {
         settings.blocklist = None;
         settings::save(&file, &settings)?;
     }
-    let _ = settings::take_request(&file);
     settings::take_quit(&file);
 
     let drawing = window::Drawing::choose(Some(data.join("drawing")));

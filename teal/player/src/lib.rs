@@ -23,6 +23,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Tells Windows that another program opens some files now. Without this, the old icon and
+/// program stay in use for a while. It is here because Teal itself has no unsafe code.
+pub fn refresh_file_types() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+        // SAFETY: this event takes no pointers.
+        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    }
+}
+
 /// Above 100 VLC makes the sound itself louder.
 pub const MAX_VOLUME: u8 = 200;
 

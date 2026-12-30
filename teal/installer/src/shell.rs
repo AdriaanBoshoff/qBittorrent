@@ -57,6 +57,8 @@ pub struct Entry {
     pub folder: PathBuf,
     pub version: String,
     pub desktop: bool,
+    /// Opens links and torrent files. Versions up to 0.4.2 did not ask for this.
+    pub links: Option<bool>,
 }
 
 pub fn read_entry(key: &str) -> Option<Entry> {
@@ -65,6 +67,7 @@ pub fn read_entry(key: &str) -> Option<Entry> {
         folder: key.get_string("InstallLocation").ok()?.into(),
         version: key.get_string("DisplayVersion").ok()?,
         desktop: key.get_u32("DesktopShortcut").is_ok_and(|v| v == 1),
+        links: key.get_u32("OpensLinks").ok().map(|v| v == 1),
     })
 }
 
@@ -81,6 +84,9 @@ pub fn write_entry(key: &str, entry: &Entry, size: u64) -> Result<()> {
         key.set_u32("EstimatedSize", (size / 1024) as u32)?;
         key.set_u32("NoModify", 1)?;
         key.set_u32("NoRepair", 1)?;
+        if let Some(links) = entry.links {
+            key.set_u32("OpensLinks", links.into())?;
+        }
         key.set_u32("DesktopShortcut", entry.desktop.into())
     };
     write().context("Could not add Teal to the list of installed apps")

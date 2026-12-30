@@ -34,6 +34,10 @@ automatic update, but a newer installer updates an older copy.
   Windows Settings keeps the downloads. It also keeps the settings, unless you choose otherwise.
 * `dist\Teal-<version>.zip` is the same program without an installer.
 
+The installer and Teal's settings can both make Windows open magnet links and torrent files with
+Teal. Teal always shows what is in a torrent first, and only downloads after you agree. If you chose
+another program in Windows before, only you can change that. The settings then have a button for it.
+
 It also makes `dist\Teal-Server-<version>-windows-x86_64.zip`, which the next part explains.
 
 The script first builds the interface for browsers. That needs two more tools, once:

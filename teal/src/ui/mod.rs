@@ -177,6 +177,9 @@ pub struct App {
     notice: Option<String>,
     #[cfg(feature = "window")]
     pub tray: Option<Tray>,
+    #[cfg(feature = "window")]
+    /// Links and files from Windows, to open one after the other.
+    waiting: std::collections::VecDeque<String>,
     hidden: bool,
     #[cfg(feature = "window")]
     /// The window is outside the screen since a hidden start.
@@ -229,6 +232,8 @@ impl App {
             notice: None,
             #[cfg(feature = "window")]
             tray: None,
+            #[cfg(feature = "window")]
+            waiting: Default::default(),
             hidden: false,
             #[cfg(feature = "window")]
             outside: false,
