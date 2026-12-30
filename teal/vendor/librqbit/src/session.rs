@@ -308,6 +308,10 @@ pub struct AddTorrentOptions {
 
     // Custom trackers
     pub trackers: Option<Vec<String>>,
+
+    /// Teal: tells how the search for the file list of a magnet link goes.
+    #[serde(skip)]
+    pub lookup: Option<Arc<crate::LookupProgress>>,
 }
 
 pub struct ListOnlyResponse {
@@ -1370,11 +1374,13 @@ impl Session {
                     (metadata, peer_rx)
                 }
                 None => {
+                    let lookup = opts.lookup.clone().unwrap_or_default();
+                    lookup.set_board(board.clone());
                     let peer_rx = make_peer_rx().context(
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                     )?;
                     let resolved_magnet = self
-                        .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
+                        .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts, lookup)
                         .await?;
 
                     // Add back seen_peers into the peer stream, as we consumed some peers
@@ -1795,6 +1801,7 @@ impl Session {
         peer_rx: PeerStream,
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
+        lookup: Arc<crate::LookupProgress>,
     ) -> anyhow::Result<ResolveMagnetResult> {
         match read_metainfo_from_peer_receiver(
             self.peer_id_for(info_hash),
@@ -1804,6 +1811,7 @@ impl Session {
             Some(self.merge_peer_opts(peer_opts)),
             self.connector.clone(),
             self.client_name_and_version.clone(),
+            lookup,
         )
         .await
         {

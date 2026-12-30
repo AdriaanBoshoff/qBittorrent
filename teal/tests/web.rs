@@ -50,7 +50,10 @@ async fn until(what: &str, mut check: impl FnMut() -> bool) {
 
 impl Panel {
     async fn start(dir: &Path) -> Self {
-        let settings = settings(dir);
+        Self::start_with(dir, settings(dir)).await
+    }
+
+    async fn start_with(dir: &Path, settings: Settings) -> Self {
         let data = dir.join("data");
         std::fs::create_dir_all(&data).unwrap();
         let engine = Engine::start(data, settings.clone(), || {}).unwrap();
@@ -234,7 +237,11 @@ async fn adds_and_controls_a_torrent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn gives_a_browser_the_full_interface() {
     let dir = tempfile::tempdir().unwrap();
-    let panel = Panel::start(dir.path()).await;
+    // A peer that takes connections but never says anything.
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut settings = settings(dir.path());
+    settings.first_peers = vec![silent.local_addr().unwrap()];
+    let panel = Panel::start_with(dir.path(), settings).await;
     let sam = panel.sign_in("sam", PASSWORD).await.unwrap();
     let guest = panel.sign_in("guest", PASSWORD).await.unwrap();
     let full = async |who: &str, query: &str| -> Value {
@@ -290,6 +297,40 @@ async fn gives_a_browser_the_full_interface() {
         json!(downloads)
     );
     assert!(full(&guest, "").await["settings"][1]["last_folder"].is_null());
+
+    // A magnet link that nobody answers. Only the one who asked sees how it goes.
+    let link = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
+    let search = panel.send("/api/full-review", &sam, Some(link.into_bytes()));
+    let watch = async {
+        loop {
+            let seen = full(&sam, "").await["snapshot"]["lookup"].clone();
+            if seen["found"] == 1 {
+                assert_eq!(seen["answered"], 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(full(&guest, "").await["snapshot"]["lookup"].is_null());
+        assert!(panel.engine.snapshot().lookup.is_none());
+        let state: Value = panel
+            .send("/api/state", &sam, None)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(state["lookup"][0], "1 peer, none answered yet");
+        let stop = json!({ "Command": "CancelReview" });
+        assert_eq!(
+            panel.post("/api/command", &sam, stop).await.status(),
+            StatusCode::OK
+        );
+        assert!(full(&sam, "").await["snapshot"]["lookup"].is_null());
+    };
+    let both = async { tokio::join!(search, watch) };
+    let (stopped, ()) = tokio::time::timeout(Duration::from_secs(8), both)
+        .await
+        .unwrap();
+    assert_eq!(stopped.status(), StatusCode::BAD_REQUEST);
 
     // Everything for the selected torrent, and the files only once.
     let id = panel.engine.snapshot().torrents[0].id.clone();

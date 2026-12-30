@@ -259,7 +259,11 @@ impl Engine {
                 inner.want.peer = peer;
                 inner.asked = None;
             }
-            Command::CancelReview => inner.review += 1,
+            Command::CancelReview => {
+                inner.review += 1;
+                drop(inner);
+                self.queue(&Sent::Command(Command::CancelReview));
+            }
             Command::ReviewMagnet(link) => {
                 drop(inner);
                 self.review(link.trim().as_bytes().to_vec());

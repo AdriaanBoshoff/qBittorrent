@@ -23,6 +23,8 @@ Changes made for Teal:
 * `src/session.rs`, `src/torrent_state/mod.rs`: a torrent keeps a list with the state of its
   trackers, `Session::recheck` checks all files again, and `Session::stop` gives trackers a
   moment to hear that Teal stops.
+* `src/lookup.rs`: `AddTorrentOptions::lookup` counts the peers and trackers while the file list
+  of a magnet link is fetched.
 * Tests, examples, the web interface and the build script were removed.
 
 To update: copy the new version here, apply the first change again, and run `cargo test` in `teal`.

@@ -17,9 +17,9 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, DhtSessionConfig,
-    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
-    TorrentStatsState, api::TorrentIdOrHash, limits::LimitsConfig, storage::StorageFactoryExt,
-    tracker_comms,
+    ListenerOptions, LookupProgress, ManagedTorrent, Session, SessionOptions,
+    SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash, limits::LimitsConfig,
+    storage::StorageFactoryExt, tracker_comms,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -30,7 +30,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    sync::{
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        watch,
+    },
     task::JoinHandle,
 };
 
@@ -459,6 +462,7 @@ async fn run(
             layouts: layouts.clone(),
             out: out.clone(),
             review: None,
+            lookup: None,
             files: HashMap::new(),
             moves: HashMap::new(),
             failed: HashSet::new(),
@@ -572,6 +576,7 @@ struct Worker {
     layouts: Arc<Layouts>,
     out: Output,
     review: Option<JoinHandle<()>>,
+    lookup: Option<watch::Receiver<Option<Lookup>>>,
     files: HashMap<String, Arc<Vec<FileRow>>>,
     moves: HashMap<String, Move>,
     /// Torrents that could not be moved. Teal tries again after a change.
@@ -670,6 +675,7 @@ impl Worker {
         if let Some(task) = self.review.take() {
             task.abort();
         }
+        self.lookup = None;
     }
 
     async fn handle(&mut self, command: Command, totals: &mut Totals) {
@@ -702,13 +708,20 @@ impl Worker {
                 let _ = reply.send(self.add(*new).await.map_err(explain));
                 Ok(())
             }
-            Command::ReviewFor(link, reply) => {
+            Command::ReviewFor(link, news, reply) => {
                 match self.check_magnet(&link) {
                     Ok(magnet) => {
                         let session = self.session.clone();
                         let first_peers = self.settings.first_peers.clone();
                         tokio::spawn(async move {
-                            let _ = reply.send(fetch(session, magnet, first_peers).await);
+                            let left = news.clone();
+                            tokio::select! {
+                                found = fetch(session, magnet, first_peers, news) => {
+                                    let _ = reply.send(found);
+                                }
+                                // The browser doesn't wait for it any more.
+                                _ = left.closed() => {}
+                            }
                         });
                     }
                     Err(e) => {
@@ -1035,8 +1048,11 @@ impl Worker {
         };
         let (session, out) = (self.session.clone(), self.out.clone());
         let first_peers = self.settings.first_peers.clone();
+        let (news, lookup) = watch::channel(None);
+        self.lookup = Some(lookup);
         self.review = Some(tokio::spawn(async move {
-            out.event(Event::Reviewed(fetch(session, magnet, first_peers).await));
+            let found = fetch(session, magnet, first_peers, news).await;
+            out.event(Event::Reviewed(found));
         }));
     }
 
@@ -1335,6 +1351,7 @@ impl Worker {
         s.peer_files = window.peer_files;
         s.watched = self.watched.window.clone();
         s.views = views;
+        s.lookup = self.lookup.as_ref().and_then(|l| l.borrow().clone());
         s.geo = geo.state();
         s.search = self.session.get_dht().map(|dht| {
             let stats = dht.stats();
@@ -1422,21 +1439,63 @@ impl Worker {
     }
 }
 
+fn lookup(progress: &LookupProgress, begin: Instant) -> Lookup {
+    let (n, trackers) = (progress.counts(), progress.trackers());
+    let number = |f: fn(&tracker_comms::TrackerState) -> bool| {
+        trackers.iter().filter(|t| f(&t.state)).count() as u32
+    };
+    Lookup {
+        seconds: begin.elapsed().as_secs(),
+        found: n.found,
+        answered: n.answered,
+        connected: n.answered.saturating_sub(n.left),
+        failed: n.failed,
+        percent: n.percent,
+        trackers: trackers.len() as u32,
+        trackers_working: number(|s| matches!(s, tracker_comms::TrackerState::Working)),
+        trackers_failed: number(|s| matches!(s, tracker_comms::TrackerState::Failed(_))),
+        seeders: trackers.iter().filter_map(|t| t.seeders).max(),
+    }
+}
+
 /// Gets the file list of a magnet link from other people.
 async fn fetch(
     session: Arc<Session>,
     magnet: SafeMagnet,
     first_peers: Vec<SocketAddr>,
+    news: watch::Sender<Option<Lookup>>,
 ) -> Result<Review, String> {
+    let (progress, begin) = (Arc::new(LookupProgress::default()), Instant::now());
     // Fetches the file list only. Nothing is written to disk.
     let options = AddTorrentOptions {
         list_only: true,
+        lookup: Some(progress.clone()),
         initial_peers: Some(first_peers),
         ..Default::default()
     };
     let fetch = session.add_torrent(AddTorrent::from_url(magnet.link), Some(options));
-    match tokio::time::timeout(MAGNET_TIMEOUT, fetch).await {
-        Err(_) => Err("Nobody sharing this torrent answered within 3 minutes.".into()),
+    let mut fetch = std::pin::pin!(tokio::time::timeout(MAGNET_TIMEOUT, fetch));
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let result = loop {
+        tokio::select! {
+            result = &mut fetch => break result,
+            _ = tick.tick() => {
+                news.send_replace(Some(lookup(&progress, begin)));
+            }
+        }
+    };
+    news.send_replace(None);
+    match result {
+        Err(_) => Err(lookup(&progress, begin).gave_up()),
+        // The library's own words for these two are hard to understand.
+        Ok(Err(e)) if format!("{e:#}").contains("input address stream exhausted") => {
+            Err(lookup(&progress, begin).gave_up())
+        }
+        Ok(Err(e)) if format!("{e:#}").contains("no known way to resolve peers") => Err(
+            "This link names no tracker, and the public peer search is off. Teal can't find \
+             anybody to ask."
+                .into(),
+        ),
         Ok(Err(e)) => Err(explain(e)),
         Ok(Ok(AddTorrentResponse::ListOnly(found))) => {
             safety::review_torrent(&found.torrent_bytes, &magnet.trackers)

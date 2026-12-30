@@ -7,7 +7,7 @@ use super::{
     tree::{self, Row},
 };
 use crate::{
-    model::{NewTorrent, plan},
+    model::{Lookup, NewTorrent, plan},
     safety::{self, Review},
     settings::Settings,
 };
@@ -50,7 +50,7 @@ impl AddDialog {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui) -> Action {
+    pub fn show(&mut self, ui: &mut Ui, lookup: Option<&Lookup>) -> Action {
         match self {
             Self::Ask { link, error } => ask(ui, link, error.as_deref()),
             Self::Busy(what) => {
@@ -60,7 +60,14 @@ impl AddDialog {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(*what);
+                    if let Some(l) = lookup {
+                        let (minutes, seconds) = (l.seconds / 60, l.seconds % 60);
+                        ui.label(dim(format!("{minutes}:{seconds:02}")));
+                    }
                 });
+                if let Some(lookup) = lookup {
+                    searching(ui, lookup);
+                }
                 ui.add_space(12.0);
                 if secondary(ui, "Cancel", true).clicked() {
                     Action::Close
@@ -75,6 +82,24 @@ impl AddDialog {
     /// Escape should end a rename before it closes the dialog.
     pub fn keeps_open(&self) -> bool {
         matches!(self, Self::Choose(d) if d.renaming.is_some() || d.just_renamed)
+    }
+}
+
+/// Shows whether anybody is there while Teal waits for the file list.
+fn searching(ui: &mut Ui, lookup: &Lookup) {
+    ui.add_space(6.0);
+    if lookup.percent > 0 {
+        let done = lookup.percent as f32 / 100.0;
+        ui.add(egui::ProgressBar::new(done).desired_height(8.0).fill(TEAL));
+    }
+    ui.label(dim(lookup.peers_text()));
+    if let Some(trackers) = lookup.trackers_text() {
+        ui.add(Label::new(dim(trackers)).wrap());
+    }
+    if let Some((text, bad)) = lookup.verdict() {
+        let color = if bad { WARNING } else { TEXT };
+        ui.add_space(4.0);
+        ui.add(Label::new(RichText::new(text).color(color)).wrap());
     }
 }
 

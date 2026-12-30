@@ -15,7 +15,10 @@ use std::{
     sync::Arc,
 };
 #[cfg(feature = "engine")]
-use {crate::stream, tokio::sync::oneshot};
+use {
+    crate::stream,
+    tokio::sync::{oneshot, watch},
+};
 
 pub struct NewTorrent {
     pub review: Review,
@@ -37,14 +40,19 @@ pub enum Command {
     ReviewMagnet(String),
     #[serde(skip)]
     ReviewBytes(Vec<u8>),
-    #[serde(skip)]
+    /// From a browser, this only stops the search that the same user started.
     CancelReview,
     #[serde(skip)]
     Add(Box<NewTorrent>),
     /// The same for the web panel, which gets its own answer.
     #[cfg(feature = "engine")]
     #[serde(skip)]
-    ReviewFor(String, oneshot::Sender<Result<Review, String>>),
+    /// The search ends when nobody holds the other side of the first channel any more.
+    ReviewFor(
+        String,
+        watch::Sender<Option<Lookup>>,
+        oneshot::Sender<Result<Review, String>>,
+    ),
     #[cfg(feature = "engine")]
     #[serde(skip)]
     AddFor(Box<NewTorrent>, oneshot::Sender<Result<String, String>>),
@@ -311,6 +319,92 @@ pub struct Snapshot {
     pub geo: GeoState,
     /// How many computers the public peer search knows. `None` when it is off.
     pub search: Option<usize>,
+    /// The magnet link that the viewer adds now.
+    pub lookup: Option<Lookup>,
+}
+
+/// The search for the file list of a magnet link.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Lookup {
+    pub seconds: u64,
+    /// Peers with different addresses.
+    pub found: u32,
+    pub answered: u32,
+    pub connected: u32,
+    pub failed: u32,
+    /// How much of the list has arrived.
+    pub percent: u32,
+    pub trackers: u32,
+    pub trackers_working: u32,
+    /// Those that refused, or could not be reached.
+    pub trackers_failed: u32,
+    /// The highest number that a tracker gave. `None` when none of them told.
+    pub seeders: Option<u32>,
+}
+
+impl Lookup {
+    /// Before this, silence means little.
+    const PATIENCE: u64 = 30;
+
+    pub fn peers_text(&self) -> String {
+        match (self.found, self.answered) {
+            (0, _) => "No peers found yet".into(),
+            (found, 0) => format!("{}, none answered yet", count(found, "peer")),
+            (found, answered) => format!("{}, {answered} answered", count(found, "peer")),
+        }
+    }
+
+    pub fn trackers_text(&self) -> Option<String> {
+        let all = count(self.trackers, "tracker");
+        Some(match (self.trackers, self.trackers_working) {
+            (0, _) => return None,
+            (_, 0) if self.trackers_failed == self.trackers => format!("{all}, none works"),
+            (_, 0) => format!("{all}, none answered yet"),
+            (_, working) => {
+                let who = match self.seeders {
+                    None => String::new(),
+                    Some(0) => ", nobody has the whole torrent".into(),
+                    Some(1) => ", 1 person has the whole torrent".into(),
+                    Some(n) => format!(", {n} people have the whole torrent"),
+                };
+                format!("{all}, {working} answered{who}")
+            }
+        })
+    }
+
+    /// What this means, and whether it looks bad.
+    pub fn verdict(&self) -> Option<(&'static str, bool)> {
+        let known = self.seeders.is_some_and(|n| n > 0);
+        Some(match self {
+            l if l.percent > 0 => ("The file list is arriving.", false),
+            l if l.connected > 0 => ("Connected. Waiting for the file list.", false),
+            l if l.seconds < Self::PATIENCE => return None,
+            _ if known => (
+                "This torrent is alive, but the peers are hard to reach. Waiting can help.",
+                false,
+            ),
+            l if l.answered > 0 => ("Peers answered, but none of them had the file list.", true),
+            l if l.found > 0 => ("Nobody answers. This torrent may be dead.", true),
+            _ => (
+                "Nobody seems to share this torrent. It is probably dead.",
+                true,
+            ),
+        })
+    }
+
+    /// When the time is up, or everybody was asked.
+    pub fn gave_up(&self) -> String {
+        let end = match self {
+            l if l.found == 0 => "No peers were found, so this torrent is probably dead.",
+            l if l.answered == 0 => "None of the peers answered, so this torrent may be dead.",
+            _ => "Peers answered, but none of them sent it.",
+        };
+        format!("Teal did not get the file list. {end}")
+    }
+}
+
+fn count(n: u32, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 /// Turns the choices from the add dialog into checked paths.
@@ -526,3 +620,44 @@ pub const EXAMPLE_FOLDER: &str = if cfg!(windows) || cfg!(not(feature = "engine"
 } else {
     "/srv/downloads"
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_tells_dead_from_alive() {
+        let bad = |l: &Lookup| l.verdict().map(|v| v.1);
+        let mut l = Lookup {
+            trackers: 2,
+            ..Default::default()
+        };
+        // Too early to tell.
+        assert_eq!(bad(&l), None);
+        l.seconds = 30;
+        assert_eq!(bad(&l), Some(true));
+        assert!(l.gave_up().contains("No peers were found"));
+        assert_eq!(l.trackers_text().unwrap(), "2 trackers, none answered yet");
+        l.trackers_failed = 2;
+        assert_eq!(l.trackers_text().unwrap(), "2 trackers, none works");
+        (l.trackers_failed, l.trackers_working, l.seeders) = (1, 1, Some(0));
+        assert_eq!(bad(&l), Some(true));
+        assert!(l.trackers_text().unwrap().contains("nobody has"));
+        // A tracker knows better than silence.
+        l.seeders = Some(1);
+        assert_eq!(bad(&l), Some(false));
+        assert!(
+            l.trackers_text()
+                .unwrap()
+                .ends_with("1 person has the whole torrent")
+        );
+        (l.seeders, l.found, l.failed) = (None, 5, 5);
+        assert_eq!(l.peers_text(), "5 peers, none answered yet");
+        assert_eq!(bad(&l), Some(true));
+        (l.answered, l.connected) = (2, 1);
+        assert_eq!(l.peers_text(), "5 peers, 2 answered");
+        assert_eq!(bad(&l), Some(false));
+        l.connected = 0;
+        assert_eq!(bad(&l), Some(true));
+    }
+}

@@ -62,6 +62,7 @@ pub mod limits;
 mod listen;
 mod merge_streams;
 mod peer_connection;
+mod lookup;
 mod peer_info_reader;
 mod piece_tracker;
 mod read_buf;
@@ -91,6 +92,7 @@ pub use dht;
 pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 pub use listen::{ListenerMode, ListenerOptions};
 pub use librqbit_dualstack_sockets as sockets;
+pub use lookup::{LookupCounts, LookupProgress};
 pub use peer_connection::PeerConnectionOptions;
 pub use session::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,

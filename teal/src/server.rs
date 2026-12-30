@@ -10,7 +10,7 @@ use crate::{
     folders,
     history::now,
     model::{
-        Command, EXAMPLE_FOLDER, FileRow, Health, NewTorrent, Priority, Snapshot,
+        Command, EXAMPLE_FOLDER, FileRow, Health, Lookup, NewTorrent, Priority, Snapshot,
         Status as TorrentStatus, Temp, Torrent, full_path,
     },
     safety::{self, Review},
@@ -51,7 +51,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{Notify, Semaphore, oneshot},
+    sync::{Notify, Semaphore, oneshot, watch},
 };
 use tokio_rustls::{
     TlsAcceptor,
@@ -97,6 +97,8 @@ struct Login {
     until: Instant,
     /// Torrents that were looked at, but not added yet.
     review: Option<Review>,
+    /// A magnet link that is being looked up. Without this, the search stops.
+    lookup: Option<watch::Receiver<Option<Lookup>>>,
 }
 
 struct Looking {
@@ -614,6 +616,13 @@ impl Shared {
         review.ok_or_else(|| wrong("Choose the torrent again."))
     }
 
+    /// How far the magnet link of this person is.
+    fn lookup(&self, token: &[u8; 32]) -> Option<Lookup> {
+        let sessions = self.sessions.lock().unwrap();
+        let lookup = sessions.get(token)?.lookup.as_ref()?;
+        lookup.borrow().clone()
+    }
+
     fn look(&self, viewer: u64, what: Option<(String, Option<SocketAddr>)>) {
         let mut viewers = self.viewers.lock().unwrap();
         if viewers.len() >= MOST_SESSIONS && !viewers.contains_key(&viewer) {
@@ -759,6 +768,7 @@ async fn login(
             hash: user.hash,
             until: Instant::now() + SESSION,
             review: None,
+            lookup: None,
         },
     );
     let cookie = cookie(app.https(), &secret, SESSION.as_secs());
@@ -775,7 +785,11 @@ async fn logout(State(app): App, headers: HeaderMap) -> Response {
 }
 
 async fn state(State(app): App, headers: HeaderMap) -> Result<Json<Value>, Refused> {
-    let (_, user) = app.who(&headers)?;
+    let (token, user) = app.who(&headers)?;
+    let lookup = app.lookup(&token).map(|l| {
+        let verdict = l.verdict().map(|v| v.0.to_owned());
+        [Some(l.peers_text()), l.trackers_text(), verdict]
+    });
     let s = app.snapshot.lock().unwrap();
     let torrents: Vec<Value> = s
         .torrents
@@ -811,6 +825,7 @@ async fn state(State(app): App, headers: HeaderMap) -> Result<Json<Value>, Refus
         "admin": user.admin,
         "version": env!("CARGO_PKG_VERSION"),
         "online": s.health == crate::engine::Health::Running,
+        "lookup": lookup,
         "session": [s.session.down, s.session.up],
         "torrents": torrents,
     })))
@@ -855,8 +870,10 @@ async fn full(
             copy.peers = view.peers.clone();
             (copy.me, copy.peer_files) = (view.me.clone(), view.peer_files.clone());
         }
+        copy.lookup = None;
         answer.snapshot = copy;
     }
+    answer.snapshot.lookup = app.lookup(&token);
     for t in &mut answer.snapshot.torrents {
         if ask.torrent.as_ref() == Some(&t.id) {
             answer.files_mark = mark(&t.files);
@@ -935,7 +952,7 @@ async fn command(
     headers: HeaderMap,
     Json(sent): Json<Sent>,
 ) -> Result<Json<Value>, Refused> {
-    app.admin(&headers)?;
+    let token = app.admin(&headers)?;
     let text = |e: anyhow::Error| wrong(safety::clean(&format!("{e:#}")));
     match sent {
         Sent::Command(Command::Apply(new)) => {
@@ -964,6 +981,12 @@ async fn command(
             return Err(wrong(format!(
                 "Choose a full folder path, such as {EXAMPLE_FOLDER}."
             )));
+        }
+        // Only the user's own search, not the one in the window.
+        Sent::Command(Command::CancelReview) => {
+            if let Some(session) = app.sessions.lock().unwrap().get_mut(&token) {
+                session.lookup = None;
+            }
         }
         Sent::Command(command) => app.link.send(command),
         Sent::Blocks(change) => match change {
@@ -1128,7 +1151,11 @@ async fn look_at(app: &Shared, headers: &HeaderMap, body: Bytes) -> Result<Revie
     let found = if body.starts_with(b"magnet:") {
         let link = String::from_utf8_lossy(&body).trim().to_owned();
         let (reply, answer) = oneshot::channel();
-        app.link.send(Command::ReviewFor(link, reply));
+        let (news, lookup) = watch::channel(None);
+        if let Some(session) = app.sessions.lock().unwrap().get_mut(&token) {
+            session.lookup = Some(lookup);
+        }
+        app.link.send(Command::ReviewFor(link, news, reply));
         answer
             .await
             .unwrap_or_else(|_| Err("Teal is offline.".into()))

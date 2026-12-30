@@ -5413,7 +5413,7 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "teal"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5455,7 +5455,7 @@ dependencies = [
 
 [[package]]
 name = "teal-player"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "windows",
@@ -5464,7 +5464,7 @@ dependencies = [
 
 [[package]]
 name = "teal-setup"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "directories",
@@ -5482,7 +5482,7 @@ dependencies = [
 
 [[package]]
 name = "teal-web"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "eframe",
  "teal",

@@ -1,4 +1,10 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use bencode::from_bytes;
 use buffers::{ByteBuf, ByteBufOwned};
@@ -38,7 +44,9 @@ pub(crate) async fn read_metainfo_from_peer(
     spawner: BlockingSpawner,
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
+    progress: Arc<crate::LookupProgress>,
 ) -> anyhow::Result<TorrentAndInfoBytes> {
+    let answered = Arc::new(AtomicBool::new(false));
     let (result_tx, result_rx) = tokio::sync::oneshot::channel::<
         Result<(TorrentMetaV1Info<ByteBufOwned>, ByteBufOwned), bencode::DeserializeError>,
     >();
@@ -50,6 +58,8 @@ pub(crate) async fn read_metainfo_from_peer(
         result_tx: Mutex::new(Some(result_tx)),
         locked: RwLock::new(None),
         client_name_and_version,
+        progress: progress.clone(),
+        answered: answered.clone(),
     };
     let connection = PeerConnection::new(
         addr,
@@ -65,13 +75,17 @@ pub(crate) async fn read_metainfo_from_peer(
     let (_, brx) = tokio::sync::broadcast::channel(1);
     let connection_runner = async move { connection.manage_peer_outgoing(writer_rx, brx).await };
 
-    tokio::select! {
-        result = result_reader => Ok(result??),
+    let result = tokio::select! {
+        result = result_reader => result.map_err(Into::into).and_then(|r| Ok(r?)),
         whatever = connection_runner => match whatever {
-            Ok(_) => anyhow::bail!("connection runner completed first"),
+            Ok(_) => Err(anyhow::anyhow!("connection runner completed first")),
             Err(e) => Err(e.into())
         }
+    };
+    if result.is_err() {
+        progress.ended(answered.load(Ordering::Relaxed));
     }
+    result
 }
 
 #[derive(Default)]
@@ -160,6 +174,8 @@ struct Handler {
     >,
     locked: RwLock<Option<HandlerLocked>>,
     client_name_and_version: String,
+    progress: Arc<crate::LookupProgress>,
+    answered: Arc<AtomicBool>,
 }
 
 impl PeerConnectionHandler for Handler {
@@ -172,6 +188,9 @@ impl PeerConnectionHandler for Handler {
     }
 
     fn on_handshake(&self, handshake: Handshake, _kind: ConnectionKind) -> anyhow::Result<()> {
+        if !self.answered.swap(true, Ordering::Relaxed) {
+            self.progress.answered();
+        }
         if !handshake.supports_extended() {
             anyhow::bail!(
                 "this peer does not support extended handshaking, which is a prerequisite to download metadata"
@@ -190,6 +209,10 @@ impl PeerConnectionHandler for Handler {
                 .as_mut()
                 .unwrap()
                 .record_piece(&utdata, &self.info_hash)?;
+            if let Some(l) = self.locked.read().as_ref() {
+                let got = l.received_pieces.iter().filter(|p| **p).count();
+                self.progress.received(got, l.total_pieces);
+            }
             if piece_ready {
                 let buf = Bytes::from(self.locked.write().take().unwrap().buffer);
                 let info = from_bytes::<TorrentMetaV1Info<ByteBuf>>(&buf)

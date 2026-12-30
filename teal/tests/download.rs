@@ -729,6 +729,38 @@ fn finished_files_can_be_used_while_teal_shares_them() {
 }
 
 #[test]
+fn tells_how_the_search_for_a_magnet_link_goes() {
+    let temp = tempfile::tempdir().unwrap();
+    // One that takes connections but never says anything.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let settings = Settings {
+        download_dir: temp.path().join("downloads"),
+        discovery: false,
+        local_discovery: false,
+        first_peers: vec![silent.local_addr().unwrap()],
+        ..Default::default()
+    };
+    let engine = start(&temp.path().join("data"), settings);
+    assert_eq!(engine.snapshot().lookup, None);
+    let link = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
+    engine.send(Command::ReviewMagnet(link.clone()));
+    let seen = wait("search", || {
+        engine.snapshot().lookup.filter(|l| l.found == 1)
+    });
+    assert_eq!((seen.answered, seen.connected, seen.percent), (0, 0, 0));
+    assert_eq!(seen.peers_text(), "1 peer, none answered yet");
+    engine.send(Command::CancelReview);
+    wait("the end", || {
+        engine.snapshot().lookup.is_none().then_some(())
+    });
+    // Nobody is there any more, so it ends early and says why.
+    drop(silent);
+    engine.send(Command::ReviewMagnet(link));
+    let why = reviewed(&engine).unwrap_err();
+    assert!(why.contains("None of the peers answered"), "{why}");
+}
+
+#[test]
 fn sharing_ends_at_the_chosen_ratio() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("Pack");

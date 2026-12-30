@@ -18,6 +18,7 @@ use teal::{
     },
     geo::{Details, GeoState, Network},
     history::{History, Period},
+    model::Lookup,
     safety::{Review, ReviewFile, risk},
     settings::Settings,
     storage::Priority,
@@ -226,6 +227,7 @@ fn peers() -> Vec<Peer> {
 fn sample() -> Snapshot {
     use Status::*;
     Snapshot {
+        lookup: None,
         problems: Default::default(),
         views: Default::default(),
         health: Health::Running,
@@ -426,7 +428,7 @@ struct Preview {
     out: PathBuf,
 }
 
-const SCENES: [&str; 26] = [
+const SCENES: [&str; 28] = [
     "player",
     "player_waiting",
     "player_music",
@@ -442,6 +444,8 @@ const SCENES: [&str; 26] = [
     "settings_web",
     "firewall",
     "add",
+    "add_dead",
+    "add_alive",
     "choose",
     "rename",
     "settings",
@@ -473,6 +477,22 @@ impl Preview {
             .then(|| player(&app.snapshot.torrents[1], scene, self.format));
         match scene {
             "add" => app.dialog = Some(Dialog::Add(AddDialog::ask())),
+            "add_dead" | "add_alive" => {
+                let what = "Getting the file list from other peers…";
+                app.dialog = Some(Dialog::Add(AddDialog::Busy(what)));
+                let alive = scene == "add_alive";
+                app.snapshot.lookup = Some(Lookup {
+                    seconds: if alive { 9 } else { 74 },
+                    found: if alive { 23 } else { 3 },
+                    answered: if alive { 6 } else { 0 },
+                    connected: if alive { 5 } else { 0 },
+                    percent: if alive { 60 } else { 0 },
+                    trackers: 4,
+                    trackers_working: 3,
+                    seeders: Some(if alive { 112 } else { 0 }),
+                    ..Default::default()
+                });
+            }
             "choose" => app.dialog = Some(Dialog::Add(AddDialog::Choose(Box::new(draft())))),
             "rename" => {
                 let mut d = draft();

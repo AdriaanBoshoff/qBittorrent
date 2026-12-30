@@ -86,6 +86,7 @@ async function refresh() {
   clearTimeout(timer);
   try {
     const s = await ask("state");
+    if (s.lookup) problem($("find"), s.lookup.filter(Boolean).map((l) => l.replace(/\.$/, "")).join(". ") + ".");
     if ($("panel").hidden && !simple.checked && await startFull()) return;
     $("sign-in").hidden = true;
     $("panel").hidden = false;

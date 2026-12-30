@@ -985,7 +985,7 @@ impl App {
         };
         let mut keep = true;
         let response = modal.show(ctx, |ui| match &mut dialog {
-            Dialog::Add(add) => match add.show(ui) {
+            Dialog::Add(add) => match add.show(ui, self.snapshot.lookup.as_ref()) {
                 Action::None => {}
                 Action::Close => keep = false,
                 Action::OpenFile => {
