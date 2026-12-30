@@ -1,6 +1,8 @@
 //! The settings dialog: categories on the left, the choices of one of them on the right.
 
-use super::{blocked::BlockedPage, folders::folder, parts::*, theme::*, web::WebPage};
+use super::{
+    add::REMEMBER, blocked::BlockedPage, folders::folder, parts::*, theme::*, web::WebPage,
+};
 use crate::{
     adapters,
     blocks::Blocks,
@@ -307,6 +309,16 @@ impl SettingsDialog {
         ui.label("Save downloads in");
         folder(ui, &mut self.download_dir);
         ui.add_space(4.0);
+        let remember = &mut self.draft.remember_folder;
+        if checkbox(ui, remember, false, REMEMBER).changed() && !*remember {
+            self.draft.last_folder = None;
+        }
+        if let Some(last) = self.draft.last_folder.as_ref() {
+            note(
+                ui,
+                &format!("The next torrent starts with {}", last.display()),
+            );
+        }
         checkbox(
             ui,
             &mut self.use_temp,

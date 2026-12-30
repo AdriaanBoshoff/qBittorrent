@@ -306,16 +306,23 @@ impl App {
                 // A result that arrives after Cancel is ignored.
                 Event::Reviewed(result) if waiting && self.adding.is_none() => {
                     self.dialog = Some(Dialog::Add(match result {
-                        Ok(review) => AddDialog::Choose(Box::new(Draft::new(
-                            review,
-                            &self.settings.download_dir,
-                        ))),
+                        Ok(review) => {
+                            AddDialog::Choose(Box::new(Draft::new(review, &self.settings)))
+                        }
                         Err(e) => AddDialog::failed(e),
                     }));
                 }
                 Event::Reviewed(_) => {}
                 Event::Added(Ok(_)) => {
-                    self.adding = None;
+                    if let Some(draft) = self.adding.take() {
+                        let (folder, remember) = draft.used();
+                        if self.settings.used_folder(&folder, remember) {
+                            if let Err(e) = save(&self.settings_file, &self.settings) {
+                                self.notice = Some(format!("{e:#}"));
+                            }
+                            self.send(Command::Apply(Box::new(self.settings.clone())));
+                        }
+                    }
                     if waiting {
                         self.dialog = None;
                     }

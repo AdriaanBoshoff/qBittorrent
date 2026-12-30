@@ -65,6 +65,9 @@ impl Proxy {
 #[serde(default)]
 pub struct Settings {
     pub download_dir: PathBuf,
+    /// The next torrent starts with the folder of the last one.
+    pub remember_folder: bool,
+    pub last_folder: Option<PathBuf>,
     /// Unfinished torrents stay in this folder, and move when they are complete.
     pub temp_dir: Option<PathBuf>,
     /// In KB/s. Zero means no limit.
@@ -120,6 +123,8 @@ impl Default for Settings {
         let downloads = PathBuf::new();
         Self {
             download_dir: downloads.join("Torrents"),
+            remember_folder: false,
+            last_folder: None,
             temp_dir: None,
             down_limit: 0,
             up_limit: 0,
@@ -147,8 +152,26 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// What the add dialog suggests.
+    pub fn next_folder(&self) -> &Path {
+        let last = self.last_folder.as_ref().filter(|_| self.remember_folder);
+        last.unwrap_or(&self.download_dir)
+    }
+
+    /// After a torrent was added. Tells whether something changed.
+    pub fn used_folder(&mut self, folder: &Path, remember: bool) -> bool {
+        let last = remember.then(|| folder.to_owned());
+        let changed = self.remember_folder != remember || self.last_folder != last;
+        (self.remember_folder, self.last_folder) = (remember, last);
+        changed
+    }
+
     pub fn check(&self) -> Result<()> {
-        let folders = [Some(&self.download_dir), self.temp_dir.as_ref()];
+        let folders = [
+            Some(&self.download_dir),
+            self.last_folder.as_ref(),
+            self.temp_dir.as_ref(),
+        ];
         anyhow::ensure!(
             folders.into_iter().flatten().all(|f| full_path(f)),
             "Choose a full folder path, such as {EXAMPLE_FOLDER}."
@@ -299,6 +322,19 @@ pub fn take_requests(settings_file: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_the_last_folder_only_when_asked() {
+        let mut s = Settings::default();
+        let (usual, films) = (s.download_dir.clone(), Path::new("D:\\Films"));
+        assert!(!s.used_folder(films, false));
+        assert_eq!(s.next_folder(), usual);
+        assert!(s.used_folder(films, true) && !s.used_folder(films, true));
+        assert_eq!(s.next_folder(), films);
+        assert_eq!(s.download_dir, usual);
+        assert!(s.used_folder(films, false));
+        assert_eq!(s.next_folder(), usual);
+    }
 
     #[test]
     fn passes_every_request_once() {

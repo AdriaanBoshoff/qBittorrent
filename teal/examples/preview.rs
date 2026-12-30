@@ -322,10 +322,11 @@ fn draft() -> Draft {
         dropped_trackers: 1,
         bytes: Vec::new(),
     };
-    Draft::new(
-        review,
-        std::path::Path::new("C:\\Users\\me\\Downloads\\Torrents"),
-    )
+    let settings = Settings {
+        download_dir: "C:\\Users\\me\\Downloads\\Torrents".into(),
+        ..Default::default()
+    };
+    Draft::new(review, &settings)
 }
 
 /// A drawn landscape, so no real film is needed.

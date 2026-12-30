@@ -157,6 +157,7 @@ impl Settings {
     pub fn for_viewer(&self) -> Self {
         let mut s = self.clone();
         (s.download_dir, s.temp_dir, s.blocklist) = (PathBuf::new(), None, None);
+        s.last_folder = None;
         (s.adapter, s.web) = (None, WebPanel::default());
         s.proxy = crate::settings::Proxy {
             on: s.proxy.on,

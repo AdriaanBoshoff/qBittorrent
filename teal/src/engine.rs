@@ -509,6 +509,8 @@ async fn run(
                                            new.sharing
                                        },
                                        web: new.web.clone(),
+                                       remember_folder: new.remember_folder,
+                                       last_folder: new.last_folder.clone(),
                                        temp_dir: new.temp_dir.clone(),
                                        max_downloads: new.max_downloads,
                                        stop_at_ratio: new.stop_at_ratio,

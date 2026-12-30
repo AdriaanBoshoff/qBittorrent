@@ -269,6 +269,28 @@ async fn gives_a_browser_the_full_interface() {
     assert_eq!(answer.status(), StatusCode::OK);
     until("torrent", || !panel.engine.snapshot().torrents.is_empty()).await;
 
+    // The browser asks to remember the folder. Torrents keep going meanwhile.
+    let mut new = full(&sam, "").await["settings"][1].clone();
+    assert_eq!(new["remember_folder"], false);
+    new["remember_folder"] = json!(true);
+    new["last_folder"] = json!("short");
+    let apply = |new: &Value| json!({ "Command": { "Apply": new } });
+    let refused = panel.post("/api/command", &sam, apply(&new)).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    new["last_folder"] = json!(downloads);
+    let answer = panel.post("/api/command", &sam, apply(&new)).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    for _ in 0..100 {
+        let health = panel.engine.snapshot().health;
+        assert!(matches!(health, Health::Running), "Teal started again");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        full(&sam, "").await["settings"][1]["last_folder"],
+        json!(downloads)
+    );
+    assert!(full(&guest, "").await["settings"][1]["last_folder"].is_null());
+
     // Everything for the selected torrent, and the files only once.
     let id = panel.engine.snapshot().torrents[0].id.clone();
     let all = full(&sam, &format!("torrent={id}")).await;

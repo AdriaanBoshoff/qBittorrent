@@ -9,6 +9,7 @@ use super::{
 use crate::{
     model::{NewTorrent, plan},
     safety::{self, Review},
+    settings::Settings,
 };
 use eframe::egui::{
     self, Align, Key, Label, Layout, Rect, RichText, Role, ScrollArea, Sense, Ui, WidgetInfo, vec2,
@@ -114,9 +115,13 @@ fn ask(ui: &mut Ui, link: &mut String, error: Option<&str>) -> Action {
     action
 }
 
+/// Also in the settings.
+pub const REMEMBER: &str = "Remember the last folder I used";
+
 pub struct Draft {
     review: Review,
     download_dir: String,
+    remember: bool,
     folder: Option<String>,
     paths: Vec<Vec<String>>,
     wanted: Vec<bool>,
@@ -130,9 +135,10 @@ pub struct Draft {
 }
 
 impl Draft {
-    pub fn new(review: Review, download_dir: &std::path::Path) -> Self {
+    pub fn new(review: Review, settings: &Settings) -> Self {
         let mut draft = Self {
-            download_dir: download_dir.display().to_string(),
+            download_dir: settings.next_folder().display().to_string(),
+            remember: settings.remember_folder,
             folder: review.folder.clone(),
             paths: review
                 .files
@@ -155,6 +161,11 @@ impl Draft {
         };
         draft.changed();
         draft
+    }
+
+    /// The folder, and whether the next torrent starts with it.
+    pub fn used(&self) -> (PathBuf, bool) {
+        (self.download_dir.trim().into(), self.remember)
     }
 
     pub fn start_rename(&mut self, row: usize) {
@@ -229,6 +240,7 @@ impl Draft {
         if folder(ui, &mut self.download_dir) {
             self.changed();
         }
+        checkbox(ui, &mut self.remember, false, REMEMBER);
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -247,7 +259,7 @@ impl Draft {
                 }
             });
         });
-        let height = (screen.y - 460.0).clamp(120.0, 380.0);
+        let height = (screen.y - 500.0).clamp(120.0, 380.0);
         egui::Frame::new()
             .fill(GROUND)
             .corner_radius(RADIUS)
@@ -472,7 +484,11 @@ mod tests {
             dropped_trackers: 0,
             bytes: Vec::new(),
         };
-        Draft::new(review, std::path::Path::new("C:\\Downloads"))
+        let settings = Settings {
+            download_dir: "C:\\Downloads".into(),
+            ..Default::default()
+        };
+        Draft::new(review, &settings)
     }
 
     fn rename(d: &mut Draft, from: &str, to: &str) {
