@@ -1,6 +1,6 @@
 [package]
 name = "teal"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
 description = "A small, private BitTorrent client"
 publish = false
@@ -111,5 +111,6 @@ codegen-units = 1
 panic = "abort"
 
 [patch.crates-io]
-# A copy with a small change, see its TEAL.md.
+# Copies with small changes, see the TEAL.md in each.
 librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }
+librqbit-dht = { path = "vendor/librqbit-dht" }

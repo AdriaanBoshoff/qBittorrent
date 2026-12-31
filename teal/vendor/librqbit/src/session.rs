@@ -652,6 +652,8 @@ impl Session {
                         cancellation_token: Some(token.child_token()),
                         bind_device: bind_device.as_ref(),
                         listen_addr: Some(listen_addr),
+                        sleep_after: Some(Duration::from_secs(60)),
+                        blocked: opts.blocked.clone(),
                         ..Default::default()
                     })
                     .await

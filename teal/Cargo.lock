@@ -2917,8 +2917,6 @@ dependencies = [
 [[package]]
 name = "librqbit-dht"
 version = "9.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "558e74c5bcbb270fc19e1cf0517c26ed132f96c29b43b41f5ec5ce22470393a3"
 dependencies = [
  "anyhow",
  "backon",
@@ -5413,7 +5411,7 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "teal"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5455,7 +5453,7 @@ dependencies = [
 
 [[package]]
 name = "teal-player"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "anyhow",
  "windows",
@@ -5464,7 +5462,7 @@ dependencies = [
 
 [[package]]
 name = "teal-setup"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "anyhow",
  "directories",
@@ -5482,7 +5480,7 @@ dependencies = [
 
 [[package]]
 name = "teal-web"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "eframe",
  "teal",

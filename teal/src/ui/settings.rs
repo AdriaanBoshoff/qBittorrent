@@ -462,7 +462,8 @@ impl SettingsDialog {
         );
         note(
             ui,
-            "Off means fewer people can see what you download, but some magnet links won't work.",
+            "Teal only does this while a torrent is running or a magnet link is opened. Off means \
+             fewer people can see what you download, but some magnet links won't work.",
         );
         checkbox(
             ui,

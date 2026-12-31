@@ -71,3 +71,56 @@ fn finds_and_downloads_a_public_torrent() {
     });
     engine.stop();
 }
+
+/// cargo test --test public sleeps -- --ignored --nocapture
+#[test]
+#[ignore = "uses the internet"]
+fn public_search_sleeps_while_nothing_needs_it() {
+    // Big Buck Bunny and Sintel, both free films.
+    let links = [
+        "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c",
+        "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10",
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        download_dir: temp.path().join("Downloads"),
+        open_port: false,
+        local_discovery: false,
+        up_limit: 10,
+        down_limit: 100,
+        ..Default::default()
+    };
+    let mut engine = Engine::start(temp.path().to_owned(), settings.clone(), || {}).unwrap();
+    let look_up = |engine: &mut Engine, link: &str| {
+        engine.send(Command::ReviewMagnet(link.into()));
+        wait("file list", || match engine.events.try_recv() {
+            Ok(Event::Reviewed(r)) => Some(r.unwrap()),
+            _ => None,
+        })
+    };
+    std::thread::sleep(Duration::from_secs(8));
+    assert_eq!(engine.snapshot().search, Some(0));
+
+    let review = look_up(&mut engine, links[0]);
+    println!("knows {:?} computers", engine.snapshot().search);
+    engine.send(Command::Add(Box::new(NewTorrent {
+        download_dir: settings.download_dir.clone(),
+        folder: review.folder.clone(),
+        paths: review.files.iter().map(|f| f.path.clone()).collect(),
+        wanted: (0..review.files.len()).collect(),
+        reuse_files: false,
+        review,
+    })));
+    let id = wait("download", || {
+        let all = engine.snapshot().torrents;
+        all.iter()
+            .find(|t| t.status == Status::Downloading)
+            .map(|t| t.id.clone())
+    });
+    engine.send(Command::Pause(id));
+    wait("asleep", || {
+        (engine.snapshot().search == Some(0)).then_some(())
+    });
+    look_up(&mut engine, links[1]);
+    assert!(engine.snapshot().search > Some(0));
+}
